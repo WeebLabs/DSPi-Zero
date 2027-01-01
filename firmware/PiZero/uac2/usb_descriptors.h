@@ -8,6 +8,7 @@
 
 #define USB_VENDOR_ID           0x2E8B
 #define USB_PRODUCT_ID          0xFEAA
+#define UPDATE_DRIVE_PRODUCT_ID 0xFEAB      // z4/update_drive.c
 #define USB_BCD_DEVICE          0x0300      // UAC2 Zero; DSPi's UAC1 boards report 0x02xx
 
 #define ITF_NUM_AUDIO_CONTROL   0
@@ -41,6 +42,10 @@
     + TUD_AUDIO_DESC_FEATURE_UNIT_TWO_CHANNEL_LEN + TUD_AUDIO_DESC_STD_AS_INT_LEN + 2 * UAC2_AS_ALT_LEN)
 
 extern char usb_serial_string[17];
+// What the callbacks return. update_drive.c puts its own in place before USB starts.
+extern const void *usb_device_desc_used;
+extern const uint8_t *usb_config_desc_used;
+extern const char *usb_product_used;
 
 // DSPi's usb_descriptors.c, for its vendor commands, which find this header in place of DSPi's own.
 extern char usb_descriptor_str_serial[17];

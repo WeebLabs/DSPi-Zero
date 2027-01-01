@@ -50,6 +50,14 @@ _start:
     ldr     r4, =0x02000000
     bx      r4
 5:
+    /* A restart into the update drive (UPDATE_DRIVE_* there) goes straight on. main() clears that marker. */
+    ldr     r6, [r4, #0x10]
+    ldr     r7, =0x55504454
+    cmp     r6, r7
+    ldreq   r6, [r4, #0x14]
+    mvneq   r7, r7
+    cmpeq   r6, r7
+    beq     6f
     /* Sign of life without a UART: 4 s of fast LED flicker (GPIO 29) before anything can hang, ending
      * with the pin high (LED off if active low), unlike the firmware's solid on. Uses r0-r7 only. */
     ldr     r0, =0x3F200000             /* GPIO */

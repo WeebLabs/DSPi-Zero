@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "pwm_audio_pi.h"
+#include "update_drive.h"
 
 // main_z4.c, called from DSPi's main.c through the macros in dspi_main.c
 void z4_loop_begin(void);       // after core0_init(), before the first pass: brings USB up

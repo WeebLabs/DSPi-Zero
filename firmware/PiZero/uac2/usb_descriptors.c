@@ -26,8 +26,10 @@ static const tusb_desc_device_t device_desc = {
     .bNumConfigurations = 1,
 };
 
+const void *usb_device_desc_used = &device_desc;
+
 const uint8_t *tud_descriptor_device_cb(void) {
-    return (const uint8_t *)&device_desc;
+    return usb_device_desc_used;
 }
 
 // One streaming alt: 2 channels at the given subslot size, data OUT and feedback every 1 ms.
@@ -78,15 +80,19 @@ static const uint8_t config_desc[] = {
 
 TU_VERIFY_STATIC(sizeof(config_desc) == CONFIG_TOTAL_LEN, "config descriptor length");
 
+const uint8_t *usb_config_desc_used = config_desc;
+
 const uint8_t *tud_descriptor_configuration_cb(uint8_t index) {
     (void)index;
-    return config_desc;
+    return usb_config_desc_used;
 }
+
+const char *usb_product_used = "Weeb Labs DSPi Zero";
 
 static const char *const string_desc[] = {
     NULL,                       // 0: language
     "GitHub.com/WeebLabs",      // 1: manufacturer, as on DSPi
-    "Weeb Labs DSPi Zero",      // 2: product
+    "",                         // 2: usb_product_used
     usb_serial_string,          // 3: serial, the board's VideoCore serial
 };
 
@@ -102,7 +108,7 @@ const uint16_t *tud_descriptor_string_cb(uint8_t index, uint16_t langid) {
         if (index >= sizeof(string_desc) / sizeof(string_desc[0])) {
             return NULL;
         }
-        const char *s = string_desc[index];
+        const char *s = index == 2 ? usb_product_used : string_desc[index];
         count = strlen(s);
         if (count > 39) {
             count = 39;

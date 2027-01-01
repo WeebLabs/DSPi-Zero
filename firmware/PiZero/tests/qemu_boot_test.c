@@ -1049,8 +1049,86 @@ static uint32_t run_step(uint32_t n) {
     return 1000;
 }
 
+// A start as the firmware update drive (run_qemu_boot.sh leaves its marker in RAM): the test is the host, and
+// writes UF2 blocks to the disk. The script then compares kernel.img on the card with the image sent.
+#define DRIVE_IMAGE 200001u
+int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void *buf, uint32_t size);
+int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset, uint8_t *buf, uint32_t size);
+static uint32_t drive_at, drive_connects, drive_disconnects;
+
+static void drive_block(uint32_t lba, uint32_t n, uint32_t family, uint32_t crc) {
+    static uint32_t b[128];
+    memset(b, 0, sizeof(b));
+    b[0] = 0x0A324655u, b[1] = 0x9E5D5157u, b[2] = 0xA000u, b[3] = 0x8000u + n * 256u, b[4] = 256u, b[5] = n;
+    b[6] = (DRIVE_IMAGE + 255u) / 256u, b[7] = family, b[127] = 0x0AB16F30u;
+    b[72] = 0x4453500Cu, b[73] = DRIVE_IMAGE, b[74] = crc;
+    memcpy(&b[8], (const uint8_t *)0x8000u + n * 256u, 256);
+    if (n == b[6] - 1u) {
+        memset((uint8_t *)&b[8] + DRIVE_IMAGE % 256u, 0, 256u - DRIVE_IMAGE % 256u);
+    }
+    failures += tud_msc_write10_cb(0, lba, 0, (uint8_t *)b, 512) != 512;
+}
+
+static bool drive_says(const char *name) {      // its root directory has this file
+    static uint8_t root[512];
+    if (tud_msc_read10_cb(0, 65, 0, root, sizeof(root)) != 512) {
+        return false;
+    }
+    for (uint32_t i = 0; i < 16u; i++) {
+        if (memcmp(root + i * 32u, name, 11) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void drive_step(void) {
+    const uint32_t crc = crc32_update(0, (const void *)0x8000u, DRIVE_IMAGE), blocks = (DRIVE_IMAGE + 255u) / 256u;
+    if (drive_at == 0) {
+        uart_set_buffered(0);
+        check(drive_says("INFO_UF2TXT") && !drive_says("FAILED  TXT"), "the drive has its information file");
+        check(tud_msc_read10_cb(0, 64000, 0, (void *)&drive_at, 4) < 0, "nothing past the end of the disk");
+        drive_block(300, 0, 0xE48BFF59u, crc);
+        drive_at = 1;
+    } else if (drive_at == 1 && drive_connects == 1) {
+        check(drive_says("FAILED  TXT"), "an RP2350's file is refused, and the drive says so");
+        for (uint32_t n = 0; n < blocks; n++) {
+            drive_block(400 + n, n, 0x5A32D591u, crc ^ 1u);
+        }
+        drive_at = 2;
+    } else if (drive_at == 2 && drive_connects == 2) {
+        check(drive_says("FAILED  TXT"), "a file with a wrong CRC is refused");
+        for (uint32_t n = blocks; n--;) {       // last block first
+            drive_block(400 + n, n, 0x5A32D591u, crc);
+        }
+        drive_at = 3;
+    }
+}
+
+void __wrap_tud_connect(void) {
+    drive_connects++;
+}
+void __wrap_tud_disconnect(void) {
+    drive_disconnects++;
+}
+void __real_board_reboot(void);
+void __wrap_board_reboot(void) {
+    card_store_status_t cs;
+    card_store_status(&cs);
+    if (drive_at) {
+        check(drive_at == 3 && drive_disconnects == 3, "it restarts after the right file only");
+        check(cs.install == CARD_INSTALL_DONE, "the file is on the card");
+        printf("%s: %u checks, %u failed\n", failures ? "FAILED" : "PASS", (unsigned)checks, (unsigned)failures);
+    }
+    __real_board_reboot();
+}
+
 // Once a pass of the main loop, in place of moving the log: the log is written out at once here.
 void __wrap_uart_poll(void) {
+    if (strstr(usb_product_used, "update")) {
+        drive_step();
+        return;
+    }
     static bool first = true;
     if (first) {
         first = false;

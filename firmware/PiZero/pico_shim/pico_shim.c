@@ -34,6 +34,7 @@
 #include "pico/audio_i2s_multi.h"
 #include "pico/audio_pwm_multi.h"
 
+#include "tusb.h"
 #include "board.h"
 #include "mbox.h"
 #include "smi_out.h"
@@ -765,7 +766,11 @@ void multicore_fifo_drain(void) {}
 void reset_usb_boot(uint32_t usb_activity_gpio_pin_mask, uint32_t disable_interface_mask) {
     (void)usb_activity_gpio_pin_mask, (void)disable_interface_mask;
     card_store_sync();
-    board_reboot();     // back to the SD card's USB loader
+    irq_global_disable();
+    tud_disconnect();
+    board_delay_us(50000);
+    update_drive_arm();
+    board_reboot();
 }
 void rom_reset_usb_boot(uint32_t usb_activity_gpio_pin_mask, uint32_t disable_interface_mask) {
     reset_usb_boot(usb_activity_gpio_pin_mask, disable_interface_mask);

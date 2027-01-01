@@ -425,10 +425,13 @@ if(PIZERO_BOARD STREQUAL "zero2")
     configure_file(${CMAKE_CURRENT_LIST_DIR}/fatfs_conf/ffconf.h ${FATFS_BUILD_DIR}/ffconf.h COPYONLY)
     set(FATFS_SRC ${FATFS_BUILD_DIR}/ff.c ${FATFS_BUILD_DIR}/ffunicode.c)
 
-    set(Z4_SRC ${PLATFORM_SRC} irq.c mem_ops.c pcm_out.c pcm_rx.c i2s_rx_decode.c i2s_rx_decode_a32.S z4/i2s_input_pi.c pll_out.c smi_out.c z4/main_z4.c z4/clk_dump.c z4/z4_prof.c z4/platform_pins_pi.c z4/dspi_standins.c z4/pcm_capture_pi.c z4/spdif_rx_pi.c z4/adat_input_pi.c adat_decode.c adat_decode_a32.S z4/adat_output_pi.c z4/soft_vcxo_pi.c z4/cpu_meter.c z4/card_store.c z4/crc32_pi.c z4/i2c_pi.c z4/uart_ctrl_pi.c z4/pwm_pi.c z4/pwm_fiq_a32.S z4/pwm_audio_pi.c z4/pwm_audio_mod.c sdcard.c ${FATFS_SRC} spdif_decode.c spdif_decode_a32.S smi_frame_a32.S pico_shim/pico_shim.c uac2/usb_descriptors.c)
+    set(Z4_SRC ${PLATFORM_SRC} irq.c mem_ops.c pcm_out.c pcm_rx.c i2s_rx_decode.c i2s_rx_decode_a32.S z4/i2s_input_pi.c pll_out.c smi_out.c z4/main_z4.c z4/clk_dump.c z4/z4_prof.c z4/platform_pins_pi.c z4/dspi_standins.c z4/pcm_capture_pi.c z4/spdif_rx_pi.c z4/adat_input_pi.c adat_decode.c adat_decode_a32.S z4/adat_output_pi.c z4/soft_vcxo_pi.c z4/cpu_meter.c z4/card_store.c z4/crc32_pi.c z4/i2c_pi.c z4/uart_ctrl_pi.c z4/pwm_pi.c z4/pwm_fiq_a32.S z4/pwm_audio_pi.c z4/pwm_audio_mod.c z4/uf2_drive.c z4/update_drive.c ${TUSB_DIR}/class/msc/msc_device.c sdcard.c ${FATFS_SRC} spdif_decode.c spdif_decode_a32.S smi_frame_a32.S pico_shim/pico_shim.c uac2/usb_descriptors.c)
     set_property(SOURCE mem_ops.c APPEND PROPERTY COMPILE_OPTIONS -fno-builtin -fno-tree-loop-distribute-patterns)
     set_property(SOURCE i2s_rx_decode.c APPEND PROPERTY COMPILE_DEFINITIONS I2S_RX_A32)   # the assembly scan and frame builder
     set_property(SOURCE adat_decode.c APPEND PROPERTY COMPILE_DEFINITIONS ADAT_DECODE_A32)   # the assembly group reader
+    # TinyUSB's mass-storage class for the update drive only, so the audio images' TinyUSB stays as it is.
+    set_property(SOURCE ${TUSB_DIR}/class/msc/msc_device.c z4/update_drive.c APPEND PROPERTY COMPILE_DEFINITIONS
+        CFG_TUD_MSC=1 CFG_TUD_MSC_EP_BUFSIZE=4096)
     function(z4_image target)
         target_include_directories(${target} BEFORE PRIVATE ${CMAKE_CURRENT_LIST_DIR}/uac2 ${CMAKE_CURRENT_LIST_DIR}/pico_shim ${FATFS_BUILD_DIR})
         target_link_libraries(${target} PRIVATE dspi_z4 tinyusb_uac2)
@@ -438,6 +441,12 @@ if(PIZERO_BOARD STREQUAL "zero2")
     endfunction()
     add_executable(pizero_z4 ${Z4_SRC})
     z4_image(pizero_z4)
+    # The same as a file for the update drive.
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    add_custom_command(TARGET pizero_z4 POST_BUILD
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/tools/make_uf2.py
+            ${CMAKE_CURRENT_BINARY_DIR}/pizero_z4.img ${CMAKE_CURRENT_BINARY_DIR}/pizero_z4.uf2
+        VERBATIM)
 
     # The same image with a test inside that drives it under QEMU: tests/run_qemu_boot.sh.
     option(PIZERO_QEMU_TEST "Build pizero_z4_qemu, the image with tests/qemu_boot_test.c inside" OFF)
@@ -445,7 +454,8 @@ if(PIZERO_BOARD STREQUAL "zero2")
         add_executable(pizero_z4_qemu ${Z4_SRC} tests/qemu_boot_test.c)
         z4_image(pizero_z4_qemu)
         foreach(f shim_smi_start tusb_rhport_init pcm_capture_start i2s_input_pi_enable uart_poll
-                  tud_audio_n_available tud_audio_n_read sd_write_begin pwm_audio_start)
+                  tud_audio_n_available tud_audio_n_read sd_write_begin pwm_audio_start board_reboot
+                  tud_connect tud_disconnect)
             target_link_options(pizero_z4_qemu PRIVATE -Wl,--wrap=${f})
         endforeach()
     endif()

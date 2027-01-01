@@ -26,7 +26,9 @@
 #define CFG_TUD_ENDPOINT0_SIZE  64
 
 #define CFG_TUD_CDC             0
-#define CFG_TUD_MSC             0
+#ifndef CFG_TUD_MSC
+#define CFG_TUD_MSC             0   // the update drive's own copy of the class sets it (z4/update_drive.c)
+#endif
 #define CFG_TUD_HID             0
 #define CFG_TUD_MIDI            0
 #define CFG_TUD_VENDOR          0   // the vendor interface is claimed by a small app driver in main_uac2.c

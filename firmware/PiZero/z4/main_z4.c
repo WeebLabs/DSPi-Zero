@@ -517,9 +517,12 @@ static const usbd_class_driver_t vendor_driver = {
     .sof = NULL,
 };
 
+extern const usbd_class_driver_t update_drive_class;
+static bool update_drive;       // this start is the firmware update drive (update_drive.h)
+
 usbd_class_driver_t const *usbd_app_driver_get_cb(uint8_t *driver_count) {
     *driver_count = 1;
-    return &vendor_driver;
+    return update_drive ? &update_drive_class : &vendor_driver;
 }
 
 #define REQ_Z_GET_STATS 0x4F
@@ -1754,6 +1757,15 @@ int main(void) {
     set_serial_string();
     mbox_set_power_state(VCMAILBOX_DEVICE_USB_HCD, 1);
     uart_set_buffered(1);
+
+    update_drive = update_drive_armed();
+    if (update_drive) {
+        irq_global_enable();
+        pico_shim_flash_init();
+#define STR(x) #x
+#define XSTR(x) STR(x)
+        update_drive_run("DSPi " XSTR(FW_VERSION_MAJOR) "." XSTR(FW_VERSION_MINOR) "." XSTR(FW_VERSION_PATCH));
+    }
 
     // Outputs first, with interrupts on for its composer, so DSPi's slots start on the SMI's frame clock.
     shim_smi_start();

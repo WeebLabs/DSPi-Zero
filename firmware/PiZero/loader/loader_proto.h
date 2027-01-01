@@ -37,3 +37,7 @@
 #define LOADER_HANDOFF_ADDR     0x01F00000u
 #define LOADER_HANDOFF_MAGIC    0x48414E44u     // "HAND"
 
+// The same for DSPi's own update drive (z4/update_drive.h): startup.S skips its flicker, and main() clears it.
+#define UPDATE_DRIVE_ADDR       (LOADER_HANDOFF_ADDR + 0x10u)
+#define UPDATE_DRIVE_MAGIC      0x55504454u     // "UPDT"
+

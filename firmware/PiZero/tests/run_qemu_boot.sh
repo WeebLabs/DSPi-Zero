@@ -55,10 +55,16 @@ BLANK=$!
 start "${LOG%.log}_exact.log" "$B/card_exact.img" -icount shift=2 \
     -device loader,addr=0x01F00020,data=1,data-len=4 > /dev/null &
 EXACT=$!
+# And one that starts as the firmware update drive, with the marker a restart into it leaves in RAM.
+"$B/mkcard" "$B/card_drive.img" boot/config_card.txt
+start "${LOG%.log}_drive.log" "$B/card_drive.img" \
+    -device loader,addr=0x01F00010,data=0xAAAFBBAB55504454,data-len=8 > /dev/null &
+DRIVE=$!
 BAD=0
 (start "$LOG" "$B/card.img") && (start "${LOG%.log}2.log" "$B/card.img") || BAD=1
 wait $BLANK || { cat "${LOG%.log}_blank.log"; BAD=1; }
 wait $EXACT || { cat "${LOG%.log}_exact.log"; BAD=1; }
+wait $DRIVE || { cat "${LOG%.log}_drive.log"; BAD=1; }
 [ $BAD -eq 0 ]
 grep "PWM\|^PASS" "${LOG%.log}_exact.log"
 grep "no usable card\|^PASS" "${LOG%.log}_blank.log"
@@ -72,4 +78,6 @@ if [ -x /sbin/fsck_msdos ]; then
     dd if="$B/card.img" of="$B/card_part.img" bs=512 skip="$START" 2> /dev/null
     /sbin/fsck_msdos -n "$B/card_part.img"
 fi
-echo "PASS: two starts on one card, one on a blank card, one with exact time"
+"$B/mkcard" -x "$B/card_drive.img" kernel.img "$B/drive_kernel.img"
+head -c 200001 "$B/pizero_z4_qemu.img" | cmp - "$B/drive_kernel.img"
+echo "PASS: two starts on one card, one on a blank card, one with exact time, one as the update drive"

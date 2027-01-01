@@ -826,7 +826,7 @@ The S/PDIF row was taken before the decoder was made cheaper (section 23). It no
 - `pizero_load.py` reached the loader in 7.1 and 7.4 s and started the image it sent, twice. So the marker survives the watchdog reset.
 - The loader's own reboot request brought DSPi back from the card in 6.1 s, 4 s of which is startup.S's LED flicker.
 
-An image sent over USB runs until the power is removed. Keeping it means copying it onto the card as `kernel.img`, because the loader cannot write the card.
+An image sent over USB runs until the power is removed. To keep one, `pizero_load.py --install` puts it on the card (section 34), and so does the update drive (section 41).
 
 ## 27. A cheaper output path
 
@@ -1576,3 +1576,30 @@ DSPi's own figures are -104 dB or better on High and -58 dB at 10 kHz on Medium.
 The first build had both pins low on most starts, which the emulator could not show. Its set-up wrote the block's registers before the block's clock ran, and some writes were lost. Now the clock starts first, and every register is read back and written again if it did not hold. None has needed a second write since. The block's gap flags (STA bits 4 and 5) come and go from start to start and mean nothing here: with them set in nearly every poll, the pins did not move against S/PDIF over several seconds.
 
 The build is installed on the card, and the check passes after a start from it. Not tested: the sound through a filter.
+
+## 41. Firmware updates from a USB drive
+
+`SYS.ENTER_BOOTLOADER` restarts the board as a USB drive called DSPI-ZERO, as it restarts an RP2350 into its ROM's. Before, it only restarted DSPi. A UF2 file copied onto the drive goes to the SD card as `kernel.img`, the one before it stays as `kernel.old`, and the board restarts from the new one. Presets and settings are not touched. Ejecting the drive, or a power cycle, leads back to DSPi with nothing changed. The command works over the UART too.
+
+- **It is part of DSPi's image** (`z4/update_drive.c`), not of the USB loader of section 26, so a card needs no second file for it. The command leaves a marker in RAM and resets the board. `startup.S` then skips its LED flicker, and `main()` starts the drive instead of DSPi. While DSPi runs, the drive costs nothing.
+- **The disk** is 31 MB of RAM with a FAT16 file system (`z4/uf2_drive.c`). Each written sector is checked for a UF2 block. The blocks may come in any order, and every one carries the image's size and CRC-32, so two builds cannot mix.
+- **Before the old kernel goes,** the CRC, the first instruction and the card's `config.txt` are checked, and the new file is read back from the card. This is the code behind `pizero_load.py --install`.
+- **A refused file.** The drive leaves for a moment and comes back with the reason in `FAILED.TXT`. The UF2 family is our own, 0x5A32D591, so a file for an RP2040 or RP2350 is refused here, and their ROMs should ignore ours.
+- **The file.** The build writes `pizero_z4.uf2` beside the image, with `tools/make_uf2.py`.
+- **DSPi Console** looks for an RP2040 or RP2350 drive (USB 2E8A) in its updater and carries files for those two only. It does not recognise this drive (2E8B:FEAB), so for now the file is copied by hand.
+
+**On the Mac.** `tests/uf2_drive_test.py` runs the disk and the collector. macOS mounts the disk, `fsck_msdos` finds nothing wrong with it, and a file that macOS copied is found whole. Files with wrong fields, other families and mixed builds are refused.
+
+**Emulator.** One more start in `run_qemu_boot.sh` comes up as the drive. It refuses an RP2350's file and one with a wrong CRC, takes the right one sent last block first, and the kernel on the card is byte for byte the one sent. QEMU has no USB, so the test calls the drive as TinyUSB would.
+
+**On the board (2027-01-01).** The card still had section 40's build. This one was loaded into RAM, came up as the drive and was given its own UF2 file, and the card has started it since. `update_drive_check.py` then passes from the card, with a Mac as the host and nothing wired:
+
+| Step | Time |
+|---|---|
+| From the command to the mounted drive | 4.9 to 5.1 s |
+| From ejecting it to DSPi | 7.9 s |
+| From the end of the copy to DSPi, file copied whole | 10.8 and 11.8 s |
+| The same, written in 16 KB pieces as Console does | 16.7 s |
+| From an RP2350's file to the drive with `FAILED.TXT` | 10.0 s |
+
+Output pins, the preset directory and the device name were as before. `uac2_stream_check.py 2` and `smi_check.py` pass on the installed build. Not tested: Windows and Linux as the host, and power lost while the card is written.
