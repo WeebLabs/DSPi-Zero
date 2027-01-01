@@ -1346,7 +1346,7 @@ The submodule moves from `release/v1.1.6` to the `v1.1.7` tag. Sections 1 to 32 
 - **Each pass.** `watchdog_update()` runs the Pi's own work (PLLA watchdog and row choice, captures, bench requests, sensors, CPU meter). `watchdog_enable()`, which comes once before the loop, brings USB up.
 - **Audio delivery.** TinyUSB hands over received audio only inside `tud_task()`, so every delivery point runs it. A starting stream restarts the pipeline only at the main loop's own delivery points, not inside a handler that waits for a fade.
 - **External-clock I2S input.** The drain, the prefill's end and the delivery also wait until PLLA follows the master, as before.
-- **Left out.** The UART and I2C control interfaces and the control surfaces are stored but not polled (control surfaces since done, section 36). DSPi's mode never asks for Core 1.
+- **Left out.** The UART and I2C control interfaces and the control surfaces are stored but not polled (since done: control surfaces in section 36, UART in section 38). DSPi's mode never asks for Core 1.
 
 `main_z4.c` starts the hardware and calls `z4_dspi_run()`, which does not return.
 
@@ -1479,7 +1479,7 @@ DSPi's buttons, switches, encoders, LEDs, on/off outputs, IR remote, displays, m
 - **Pins.** Any header GPIO from 2 to 27 that nothing else uses. With the default outputs and inputs, GPIO 2, 3, 5, 6, 7, 14, 15, 17, 18, 19, 21, 26 and 27 are free. GPIO 14 and 15 carry the boot log until a control takes them.
 - **Edges for IR.** DSPi's receiver code times every edge in an interrupt. The shim gives it the Pi's GPIO bank 0 interrupt, with rising and falling detection on that pin only.
 - **Displays** are on GPIO 2 and 3, the only I2C pins on the header. DSPi writes one word at a time to the RP2350's I2C block. `z4/i2c_pi.c` collects the words up to their STOP, since the Pi's BSC needs the length of a transfer before it starts, and then runs the transfer from the main loop, a few register accesses each pass, so nothing waits for the bus. A missing acknowledge reaches DSPi as an abort, and it tries again every second.
-- **Refused.** Potentiometers, since the Pi has no ADC. The UART and I2C control interfaces still do nothing.
+- **Refused.** Potentiometers, since the Pi has no ADC. The UART control interface is in section 38. The I2C one still does nothing.
 
 **Bench request `0x54`** moves an unconnected pin with its own pull resistor, or plays a list of times on it, so the controls can be tested without wiring. `tools/control_surface_check.py` uses it while a tone plays.
 
@@ -1506,3 +1506,19 @@ DSPi's PWM LEDs and dimmable outputs work on any free header pin. `z4/pwm_pi.c` 
 
 - The Pi starts a `kernel.img` with the A53's timers divided down to 1 MHz, though `CNTFRQ` says 19.2 MHz, so the first run gave 122 Hz. `pwm_pi.c` sets the divider itself.
 - DSPi refuses a second PWM pin 16 away from another, such as 21 beside 5, since they share an output on the RP2350. The shim numbers the slices so that no two pins do.
+
+## 38. UART control interface
+
+An external controller can drive DSPi over a UART on GPIO 14 (TX) and 15 (RX), 8N1, from 9600 to 1000000 baud. The protocol is DSPi's, in `uart_control.h`, and DSPi's code is unchanged. It is off until it is switched on over USB (`XPORT.UART_CONFIG`), and the setting is kept on the card.
+
+- **Driver.** The Pi's UART0 and the RP2350's UARTs are the same ARM block, so DSPi reads and writes the Pi's registers directly. `z4/uart_ctrl_pi.c` has the set-up calls, and the shim maps the interrupt. The Pi's FIFO holds 16 bytes to the RP2350's 32, so the interrupt comes at 2, which leaves 140 us at 1000000 baud.
+- **Boot log.** It has the same UART. It stops when the interface comes up, and starts again when the interface is switched off. A crash report still goes out, at the controller's baud rate.
+- **At power-up** the Pi's own firmware and the start of the log are sent at 115200 baud before the interface is up, whatever its setting. A controller must ignore them: they are not valid frames.
+
+**Bench request `0x55`** loops the UART back inside the chip, sends a request through it, and keeps DSPi's answer, so nothing has to be connected. `tools/uart_control_check.py` uses it.
+
+**Emulator.** `run_qemu_boot.sh` reads and writes a setting, reads every parameter in one reply of 5692 bytes, sends a damaged request, gets a notification of a change made over USB, and switches the interface off again.
+
+**On the board (2027-01-01).** `uart_control_check.py` passes at 9600, 115200 and 1000000 baud. Every parameter read over the UART matches USB, and took 72 ms at 1000000 baud, 57 of them on the wire. 91, 613 and 650 requests in a row were all answered, with no framing or overrun errors, while a tone played with no dry frames or late blocks. Every parameter was also written back in one request. That test does not use the pins.
+
+`uart_control_check.py --wired` does: the Pi asks another DSPi, an RP2040 on v1.1.7, over GPIO 14 and 15, and its answers are compared with its own USB. It passes at the same three rates: all 5692 bytes of parameters match, and 94, 743 and 806 requests in a row were answered with none wrong and no framing or overrun errors. The Pi only asked in that test. DSPi on the Pi answering a controller over the wires has not been tried. The build is installed on the card, and passes after a start from it.

@@ -2,8 +2,9 @@
 
 #include "hardware/address_mapped.h"
 
-// RP2350 UART API, for DSPi's UART control interface. Two RAM stand-ins: nothing is received and
-// whatever is written goes nowhere. The SDK's uart_init is renamed: the Pi's own uart.h owns that name.
+// RP2350 UART API, for DSPi's UART control interface: z4/uart_ctrl_pi.c. uart0 is the Pi's own PL011, whose
+// registers are the RP2350's, and uart1 a stand-in in RAM. The SDK's uart_init is renamed: the Pi's own uart.h
+// owns that name.
 #define uart_init pico_uart_init
 
 typedef struct {
@@ -14,9 +15,9 @@ typedef struct {
 } uart_hw_t;
 
 typedef struct uart_inst uart_inst_t;
-extern uart_hw_t pico_shim_uart_hw[2];
-#define uart0 ((uart_inst_t *)&pico_shim_uart_hw[0])
-#define uart1 ((uart_inst_t *)&pico_shim_uart_hw[1])
+extern uart_hw_t pico_shim_uart1_hw;
+#define uart0 ((uart_inst_t *)0x3F201000u)
+#define uart1 ((uart_inst_t *)&pico_shim_uart1_hw)
 
 typedef enum { UART_PARITY_NONE, UART_PARITY_EVEN, UART_PARITY_ODD } uart_parity_t;
 

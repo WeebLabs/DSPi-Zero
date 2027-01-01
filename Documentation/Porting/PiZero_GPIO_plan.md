@@ -25,7 +25,7 @@ DSPi lets the user move every function to the GPIO they choose. On the Pi, every
 | I2S input data, BCK and LRCLK in | GPIO snapshot (GPLEV0) | Any header GPIOs, if all of them lie within 16 and the data lines within 8 | The decoder reads a 16-bit window of each snapshot and gathers the data lines from one byte of it. |
 | DAC mute, control surfaces, general I/O | Plain GPIO | GPIO 2 to 27 | GPIO 0 and 1 are kept for a HAT's ID EEPROM. |
 | Dimmed LEDs and outputs | PWM block, or a timer | GPIO 2 to 27 | GPIO 18 or 12, and 19 or 13, get the block: 20.35 kHz in 2048 steps. Every other pin runs from the timer at 2.34 kHz in 4095 steps. |
-| UART control | PL011 or mini UART | GPIO 14 and 15 | They are the only UART pins on the header. |
+| UART control | PL011 (UART0) | GPIO 14 and 15 | They are the only UART pins on the header. The boot log has them until the interface is switched on. |
 | I2C control and displays | BSC1 | GPIO 2 and 3 | They have fixed 1.8 kΩ pull-ups on the board. |
 
 Every pin is 3.3 V only.

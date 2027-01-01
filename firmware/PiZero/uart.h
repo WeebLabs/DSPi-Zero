@@ -15,3 +15,7 @@ void uart_put_hex(uint32_t v);
 void uart_set_buffered(int on);
 void uart_poll(void);
 uint32_t uart_dropped(void);
+
+// While DSPi's control interface has the UART (z4/uart_ctrl_pi.c) the log goes nowhere.
+void uart_log_off(void);
+void uart_log_on(void);

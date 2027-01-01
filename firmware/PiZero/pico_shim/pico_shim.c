@@ -157,35 +157,50 @@ uint spin_lock_claim_unused(bool required) {
 }
 
 // ---------------------------------------------------------------------------------------------------
-// RP2350 interrupt controller: only the GPIO bank's interrupt has a counterpart here
+// RP2350 interrupt controller: only the GPIO bank's and UART 0's interrupts have a counterpart here
 
-#define GPIO_BANK0_IRQ 49u      // the BCM2837's, for GPIO 0-27
+typedef struct {
+    uint num, pi;           // the RP2350's number, and the BCM2837's
+    irq_handler_t handler;
+    bool on;
+} irq_map_t;
+static irq_map_t irq_map[] = {{IO_IRQ_BANK0, 49, 0, false}, {UART0_IRQ, 57, 0, false}};
 
-static irq_handler_t gpio_irq_handler;
-static bool gpio_irq_on;
+static irq_map_t *irq_mapped(uint num) {
+    for (uint i = 0; i < sizeof(irq_map) / sizeof(irq_map[0]); i++) {
+        if (irq_map[i].num == num) {
+            return &irq_map[i];
+        }
+    }
+    return 0;
+}
 
 void irq_set_exclusive_handler(uint num, irq_handler_t handler) {
-    if (num == IO_IRQ_BANK0) {
-        gpio_irq_handler = handler;
-        irq_set_handler(GPIO_BANK0_IRQ, handler);
+    irq_map_t *m = irq_mapped(num);
+    if (m) {
+        m->handler = handler;
+        irq_set_handler(m->pi, handler);
     }
 }
 void irq_add_shared_handler(uint num, irq_handler_t handler, uint8_t order_priority) {
     (void)num, (void)handler, (void)order_priority;
 }
 void irq_remove_handler(uint num, irq_handler_t handler) {
-    if (num == IO_IRQ_BANK0 && handler == gpio_irq_handler) {
+    irq_map_t *m = irq_mapped(num);
+    if (m && handler == m->handler) {
         irq_set_exclusive_handler(num, 0);
     }
 }
 void irq_set_enabled(uint num, bool enabled) {
-    if (num == IO_IRQ_BANK0) {
-        gpio_irq_on = enabled && gpio_irq_handler;
-        (gpio_irq_on ? irq_enable : irq_disable)(GPIO_BANK0_IRQ);
+    irq_map_t *m = irq_mapped(num);
+    if (m) {
+        m->on = enabled && m->handler;
+        (m->on ? irq_enable : irq_disable)(m->pi);
     }
 }
 bool irq_is_enabled(uint num) {
-    return num == IO_IRQ_BANK0 && gpio_irq_on;
+    irq_map_t *m = irq_mapped(num);
+    return m && m->on;
 }
 void irq_set_priority(uint num, uint8_t hardware_priority) {
     (void)num, (void)hardware_priority;
@@ -497,7 +512,7 @@ static void gpio_apply_dir(uint gpio, bool out) {
 
 // The BCM2837's pull sequence: the control, a wait, a clock to the pin, a wait, then both cleared.
 static void gpio_apply_pull(uint gpio, uint32_t pud) {
-    if (gpio < 2u || gpio > 27u || gpio_fsel(gpio) > 1u) {
+    if (gpio < 2u || gpio > 27u || (gpio_fsel(gpio) > 1u && gpio_fn[gpio] != GPIO_FUNC_UART)) {
         return;
     }
     uint32_t save = save_and_disable_interrupts();
@@ -531,6 +546,8 @@ void gpio_set_function(uint gpio, gpio_function_t fn) {
         gpio_set_fsel(gpio, fn == GPIO_FUNC_I2C ? FSEL_ALT0 : 0);
     } else if ((gpio == 14u || gpio == 15u) && (fn == GPIO_FUNC_SIO || fn == GPIO_FUNC_PWM) && gpio_fsel(gpio) == FSEL_ALT0) {
         gpio_set_fsel(gpio, 0);
+    } else if ((gpio == 14u || gpio == 15u) && fn == GPIO_FUNC_UART) {
+        gpio_set_fsel(gpio, FSEL_ALT0);     // and left so after, for the log
     }
     if (gpio >= NUM_BANK0_GPIOS) {
         return;
@@ -828,41 +845,7 @@ void flash_range_program(uint32_t flash_offs, const uint8_t *data, size_t count)
 }
 
 // ---------------------------------------------------------------------------------------------------
-// UART and PWM: nothing is received, sent or dimmed. I2C is z4/i2c_pi.c
-
-uart_hw_t pico_shim_uart_hw[2];
-
-uint uart_init(uart_inst_t *uart, uint baudrate) {
-    (void)uart;
-    return baudrate;
-}
-void uart_deinit(uart_inst_t *uart) {
-    (void)uart;
-}
-uint uart_set_baudrate(uart_inst_t *uart, uint baudrate) {
-    (void)uart;
-    return baudrate;
-}
-void uart_set_format(uart_inst_t *uart, uint data_bits, uint stop_bits, uart_parity_t parity) {
-    (void)uart, (void)data_bits, (void)stop_bits, (void)parity;
-}
-void uart_set_hw_flow(uart_inst_t *uart, bool cts, bool rts) {
-    (void)uart, (void)cts, (void)rts;
-}
-void uart_set_fifo_enabled(uart_inst_t *uart, bool enabled) {
-    (void)uart, (void)enabled;
-}
-void uart_set_irq_enables(uart_inst_t *uart, bool rx_has_data, bool tx_needs_data) {
-    (void)uart, (void)rx_has_data, (void)tx_needs_data;
-}
-bool uart_is_readable(uart_inst_t *uart) {
-    (void)uart;
-    return false;
-}
-bool uart_is_writable(uart_inst_t *uart) {
-    (void)uart;
-    return true;    // bytes written go nowhere
-}
+// PWM: z4/pwm_pi.c. The UART is z4/uart_ctrl_pi.c, and I2C z4/i2c_pi.c
 
 void pwm_set_wrap(uint slice_num, uint16_t wrap) {
     (void)slice_num;

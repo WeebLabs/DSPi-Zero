@@ -23,11 +23,14 @@
 #include "z4/card_store.h"
 #include "z4/i2c_pi.h"
 #include "z4/pwm_pi.h"
+#include "z4/uart_ctrl_pi.h"
 #include "control_surfaces.h"
 #include "crc32.h"
 #include "save_policy.h"
 #include "usb_audio.h"
 #include "vc_core.h"
+#include "vc_ctrl.h"
+#include "bulk_params.h"
 #include "usb_descriptors.h"
 #include "../z4/pcm_capture_pi.h"
 #include "../z4/z4_globals.h"
@@ -345,6 +348,50 @@ static bool near(uint32_t v, uint32_t want) {
 static CsBinding dimmed(uint8_t gpio, uint8_t flags, int16_t percent) {
     return (CsBinding){.type = CS_TYPE_AUX_PWM, .gpio = {gpio, CS_GPIO_UNUSED}, .flags = flags,
                        .extras = CS_AUX_X_BOOT_ON | CS_AUX_X_LINEAR, .value = (int16_t)(percent * 256)};
+}
+// A request to DSPi's UART interface (uart_control.h), and its reply, with the UART looped back. The log is off
+// meanwhile, so the results wait here.
+static uint16_t crc16(const uint8_t *p, uint32_t n) {
+    uint16_t c = 0xFFFF;
+    while (n--) {
+        c ^= (uint16_t)(*p++ << 8);
+        for (int i = 0; i < 8; i++) {
+            c = (uint16_t)(c & 0x8000u ? c << 1 ^ 0x1021 : c << 1);
+        }
+    }
+    return c;
+}
+static void uart_ask(uint8_t type, uint16_t id, const uint8_t *data, uint16_t len, uint16_t spoil) {
+    uint8_t *f = uart_bench_out;
+    uint32_t n = 9;
+    f[0] = 0xA5;
+    f[1] = type;
+    f[2] = (uint8_t)id;
+    f[3] = f[4] = f[5] = 0;
+    f[6] = (uint8_t)(id >> 8);
+    f[7] = (uint8_t)len;
+    f[8] = (uint8_t)(len >> 8);
+    for (uint32_t i = 0; data && i < len; i++) {
+        f[n++] = data[i];
+    }
+    uint16_t c = (uint16_t)(crc16(f + 1, n - 1) ^ spoil);
+    f[n++] = (uint8_t)c;
+    f[n++] = (uint8_t)(c >> 8);
+    uart_bench_send(n, false);
+}
+typedef struct {
+    uint32_t type, status, len, first;
+    bool whole;
+} uart_reply_t;
+static uart_reply_t uart_replies[6];
+static uart_reply_t uart_reply(void) {
+    uart_bench_status_t s;
+    uart_bench_status(&s);
+    const uint8_t *f = uart_bench_in;
+    uart_reply_t r = {f[1], f[2], f[3] | (uint32_t)f[4] << 8, f[5], false};
+    r.whole = s.taken == r.len + 7u && !s.unsent && !s.errors && f[0] == 0xA5 &&
+              crc16(f + 1, r.len + 4u) == (f[r.len + 5u] | f[r.len + 6u] << 8);
+    return r;
 }
 static float master_db(void) {
     uint32_t v = get(VC_ROUTE_MASTER_VOLUME, 0);
@@ -818,7 +865,48 @@ static uint32_t run_step(uint32_t n) {
         return 500;
     case 74:
         check(no_card || card_store_sync(), "the controls are on the card");
+        set(VC_XPORT_UART_CONFIG, 0, &(UartCtrlConfig){1, 14, 15, 1, 1000000}, sizeof(UartCtrlConfig));
+        return 100;
+    case 75:
+        uart_ask(2, VC_DYN_LOUDNESS_ENABLE, 0, 0, 0);
+        return 50;
+    case 76:
+        uart_replies[0] = uart_reply();
+        uart_ask(1, VC_DYN_LOUDNESS_ENABLE, (const uint8_t *)"\1", 1, 0);
+        return 50;
+    case 77:        // the reply, and the notification of the change
+        uart_replies[1] = uart_reply();
+        uart_replies[1].whole = get(VC_DYN_LOUDNESS_ENABLE, 0) & 1u;
+        uart_ask(2, VC_STORE_ALL_PARAMS, 0, 0, 0);
+        return 400;
+    case 78:
+        uart_replies[2] = uart_reply();
+        uart_ask(2, VC_DYN_LOUDNESS_ENABLE, 0, 0, 1);
+        return 50;
+    case 79:
+        uart_replies[3] = uart_reply();
+        uart_bench_send(0, false);
+        vc_set(CTRL_SOURCE_USB, VC_DYN_LOUDNESS_ENABLE, 0, &zero, 1);
+        return 50;
+    case 80:
+        uart_replies[4] = uart_reply();
+        uart_replies[5].status = get(VC_XPORT_STATUS, 0);
+        vc_set(CTRL_SOURCE_USB, VC_XPORT_UART_CONFIG, 0, &(UartCtrlConfig){0, 14, 15, 0, 1000000}, sizeof(UartCtrlConfig));
+        return 100;
+    case 81: {
+        const uart_reply_t *r = uart_replies;
+        check((r[5].status & 0xFFFFu) == 0x0100u, "the UART interface came up: %04x", (unsigned)(r[5].status & 0xFFFFu));
+        check(r[0].whole && r[0].type == 0x82 && !r[0].status && r[0].len == 1 && !r[0].first, "it reads loudness: %x %x %u %x",
+              (unsigned)r[0].type, (unsigned)r[0].status, (unsigned)r[0].len, (unsigned)r[0].first);
+        check(r[1].whole && r[1].type == 0x81 && !r[1].status, "and turns it on: %x %x", (unsigned)r[1].type, (unsigned)r[1].status);
+        check(r[2].whole && r[2].type == 0x82 && !r[2].status && r[2].len == sizeof(WireBulkParams), "every parameter in one reply: %u",
+              (unsigned)r[2].len);
+        check(r[3].whole && r[3].status == CTRL_STATUS_CRC_ERROR, "a damaged request is refused: %x", (unsigned)r[3].status);
+        check(r[4].whole && r[4].type == 0x40, "a change over USB is reported: %x, %u bytes", (unsigned)r[4].type,
+              (unsigned)r[4].len);
+        check(!(get(VC_XPORT_STATUS, 0) & 0xFF00u), "and it is off again, with the log back");
         break;
+    }
     default:
         return 1000;
     }

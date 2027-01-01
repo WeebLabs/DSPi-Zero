@@ -49,8 +49,10 @@
 #include "card_store.h"
 #include "i2c_pi.h"
 #include "pwm_pi.h"
+#include "uart_ctrl_pi.h"
 #include "flash_write.h"
 #include "transient_region.h"
+#include "uart_control.h"
 #include "z4.h"
 #include "z4_globals.h"
 #include "pmu.h"
@@ -939,6 +941,38 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
         }
         return true;
     }
+    // 0x55: DSPi's UART control interface, with the UART looped back. OUT wValue 0 stores part of a request at
+    // offset wIndex, 1 sends its first wIndex bytes, or with 0 only listens, 2 ends the test, and 3 is 1
+    // without the loop, to another DSPi wired to GPIO 14 and 15. IN returns the counters (wValue 0), or what DSPi sent back, from offset wIndex (wValue 1).
+    if (bench && req->bRequest == 0x55) {
+        static uart_bench_status_t s;
+        if (in) {
+            if (stage != CONTROL_STAGE_SETUP) {
+                return true;
+            }
+            if (req->wValue) {
+                return req->wIndex < UART_BENCH_TAKE_MAX && req->wLength <= UART_BENCH_TAKE_MAX - req->wIndex &&
+                       tud_control_xfer(rhport, req, uart_bench_in + req->wIndex, req->wLength);
+            }
+            uart_bench_status(&s);
+            return tud_control_xfer(rhport, req, &s, req->wLength < sizeof(s) ? req->wLength : sizeof(s));
+        }
+        if (stage != CONTROL_STAGE_SETUP) {
+            return true;
+        }
+        if (req->wValue == 0) {
+            return req->wIndex < UART_BENCH_SEND_MAX && req->wLength <= UART_BENCH_SEND_MAX - req->wIndex &&
+                   tud_control_xfer(rhport, req, uart_bench_out + req->wIndex, req->wLength);
+        }
+        if (req->wValue == 2) {
+            uart_bench_end();
+        } else if (uart_ctrl_is_live()) {
+            uart_bench_send(req->wIndex, req->wValue == 3);
+        } else {
+            return false;
+        }
+        return tud_control_status(rhport, req);
+    }
     // 0x46: PLLA (PiZero_PLLA_plan.md phase 1). OUT wValue 1 retunes to row wIndex, 2 drives the unused
     // PCM clock from source wIndex >> 12 with integer divider wIndex & 0xFFF, 3 starts the frequency
     // counter on mux wIndex & 0xFF for (wIndex >> 8) x 192000 oscillator cycles, 4 puts the SMI on PLLA
@@ -1585,6 +1619,7 @@ void z4_loop_pass(void) {
     i2c_pi_poll();
     pwm_pi_poll();
     bench_pulls_poll();
+    uart_ctrl_pi_poll();
     card_store_poll();
     // A save is done for DSPi before the card has it, so a refusal is reported here, and taken back once
     // the card has accepted the block.

@@ -3,7 +3,7 @@ catalog, Documentation/protocol/dspi_commands.json in the DSPi submodule: "OUTPU
 
 On the wire the page is wIndex's high byte, the command is bRequest and the address (a slot, an output, a
 channel) is wValue. A refused request STALLs, and SYS.LAST_RESULT then gives the reason. The Pi's bench
-requests (0x40 to 0x54) are the port's own, go to the device and do not pass through here.
+requests (0x40 to 0x55) are the port's own, go to the device and do not pass through here.
 """
 import json
 import os

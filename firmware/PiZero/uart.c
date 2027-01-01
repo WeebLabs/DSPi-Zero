@@ -24,6 +24,7 @@ static int uart_is_ready;
 static char tx_ring[TX_RING_SIZE];
 static uint32_t tx_head, tx_tail, tx_dropped;
 static int tx_buffered;
+static int log_off;            // DSPi has the UART
 
 void uart_init(uint32_t uart_clock_hz, uint32_t baud) {
     UART0->CR = 0;
@@ -44,6 +45,18 @@ void uart_init(uint32_t uart_clock_hz, uint32_t baud) {
 
     UART0->CR = CR_UARTEN | CR_TXE | CR_RXE;
     uart_is_ready = 1;
+    log_off = 0;
+}
+
+void uart_log_off(void) {
+    log_off = 1;
+    tx_head = tx_tail = 0;
+}
+
+void uart_log_on(void) {
+    if (log_off) {
+        uart_init(BOARD_UART_CLOCK_HZ, BOARD_UART_BAUD);
+    }
 }
 
 int uart_ready(void) {
@@ -52,6 +65,7 @@ int uart_ready(void) {
 
 void uart_set_buffered(int on) {
     if (!on) {
+        log_off = 0;            // a crash report goes out even to DSPi's controller, at its baud rate
         // Drain what is queued, so blocking output that follows stays in order.
         while (tx_head != tx_tail) {
             uart_poll();
@@ -72,6 +86,9 @@ uint32_t uart_dropped(void) {
 }
 
 void uart_putc(char c) {
+    if (log_off) {
+        return;
+    }
     if (c == '\n') {
         uart_putc('\r');
     }
