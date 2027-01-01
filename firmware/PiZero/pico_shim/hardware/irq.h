@@ -2,8 +2,8 @@
 
 #include "pico.h"
 
-// RP2350 NVIC interrupt API. Nothing DSPi asks for here exists on the Pi, so these record nothing
-// and never enable an interrupt. The Pi's own interrupt controller is driven through irq.h.
+// RP2350 NVIC interrupt API. Only IO_IRQ_BANK0 (gpio.h) has a counterpart on the Pi; for any other number
+// these record nothing and never enable an interrupt. The Pi's own interrupt controller is driven through irq.h.
 typedef void (*irq_handler_t)(void);
 
 void irq_set_exclusive_handler(uint num, irq_handler_t handler);

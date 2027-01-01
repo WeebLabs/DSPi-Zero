@@ -21,6 +21,7 @@
 #include "hardware/irq.h"
 #include "hardware/pio.h"
 #include "hardware/pwm.h"
+#include "../z4/pwm_pi.h"
 #include "hardware/structs/bus_ctrl.h"
 #include "hardware/structs/nvic.h"
 #include "hardware/sync.h"
@@ -29,13 +30,13 @@
 #include "pico/audio_spdif.h"
 #include "pico/audio_i2s_multi.h"
 #include "pico/audio_pwm_multi.h"
-#include "pico/i2c_slave.h"
 
 #include "board.h"
 #include "mbox.h"
 #include "smi_out.h"
 #include "adat_output.h"
 #include "i2s_input.h"
+#include "irq.h"
 #include "uart.h"
 #include "../z4/i2s_input_pi.h"
 #include "../z4/adat_input_pi.h"
@@ -156,23 +157,35 @@ uint spin_lock_claim_unused(bool required) {
 }
 
 // ---------------------------------------------------------------------------------------------------
-// RP2350 interrupt controller: nothing to drive
+// RP2350 interrupt controller: only the GPIO bank's interrupt has a counterpart here
+
+#define GPIO_BANK0_IRQ 49u      // the BCM2837's, for GPIO 0-27
+
+static irq_handler_t gpio_irq_handler;
+static bool gpio_irq_on;
 
 void irq_set_exclusive_handler(uint num, irq_handler_t handler) {
-    (void)num, (void)handler;
+    if (num == IO_IRQ_BANK0) {
+        gpio_irq_handler = handler;
+        irq_set_handler(GPIO_BANK0_IRQ, handler);
+    }
 }
 void irq_add_shared_handler(uint num, irq_handler_t handler, uint8_t order_priority) {
     (void)num, (void)handler, (void)order_priority;
 }
 void irq_remove_handler(uint num, irq_handler_t handler) {
-    (void)num, (void)handler;
+    if (num == IO_IRQ_BANK0 && handler == gpio_irq_handler) {
+        irq_set_exclusive_handler(num, 0);
+    }
 }
 void irq_set_enabled(uint num, bool enabled) {
-    (void)num, (void)enabled;
+    if (num == IO_IRQ_BANK0) {
+        gpio_irq_on = enabled && gpio_irq_handler;
+        (gpio_irq_on ? irq_enable : irq_disable)(GPIO_BANK0_IRQ);
+    }
 }
 bool irq_is_enabled(uint num) {
-    (void)num;
-    return false;
+    return num == IO_IRQ_BANK0 && gpio_irq_on;
 }
 void irq_set_priority(uint num, uint8_t hardware_priority) {
     (void)num, (void)hardware_priority;
@@ -440,6 +453,9 @@ uint pio_get_gpio_base(PIO pio) {
 #define GPSET0 0x1Cu
 #define GPCLR0 0x28u
 #define GPLEV0 0x34u
+#define GPEDS0 0x40u
+#define GPREN0 0x4Cu
+#define GPFEN0 0x58u
 #define GPPUD 0x94u
 #define GPPUDCLK0 0x98u
 
@@ -450,8 +466,17 @@ static inline uint gpio_idx(uint gpio) {
     return gpio < NUM_BANK0_GPIOS ? gpio : NUM_BANK0_GPIOS - 1u;
 }
 
+#define FSEL_ALT0 4u
+
 static inline uint32_t gpio_fsel(uint gpio) {
     return GPIO_REG(4u * (gpio / 10u)) >> (3u * (gpio % 10u)) & 7u;
+}
+
+static void gpio_set_fsel(uint gpio, uint32_t fsel) {
+    uint32_t reg = 4u * (gpio / 10u), shift = 3u * (gpio % 10u);
+    uint32_t save = save_and_disable_interrupts();
+    GPIO_REG(reg) = (GPIO_REG(reg) & ~(7u << shift)) | fsel << shift;
+    restore_interrupts(save);
 }
 
 // True when DSPi may drive this pin: a header GPIO it holds as SIO that no block has taken.
@@ -495,11 +520,24 @@ void gpio_deinit(uint gpio) {
 }
 void gpio_set_function(uint gpio, gpio_function_t fn) {
     bool was = gpio < NUM_BANK0_GPIOS && gpio_general(gpio);
+    bool was_i2c = gpio_fn[gpio_idx(gpio)] == GPIO_FUNC_I2C;
+    bool was_pwm = gpio_fn[gpio_idx(gpio)] == GPIO_FUNC_PWM;
+    if (was_pwm && pwm_pi_release(gpio)) {
+        gpio_set_fsel(gpio, 0);
+    }
     gpio_fn[gpio_idx(gpio)] = (uint8_t)fn;
+    // BSC1 on GPIO 2 and 3, and the boot log's UART, which gives GPIO 14 and 15 up when DSPi takes them.
+    if ((gpio == 2u || gpio == 3u) && (fn == GPIO_FUNC_I2C || was_i2c)) {
+        gpio_set_fsel(gpio, fn == GPIO_FUNC_I2C ? FSEL_ALT0 : 0);
+    } else if ((gpio == 14u || gpio == 15u) && (fn == GPIO_FUNC_SIO || fn == GPIO_FUNC_PWM) && gpio_fsel(gpio) == FSEL_ALT0) {
+        gpio_set_fsel(gpio, 0);
+    }
     if (gpio >= NUM_BANK0_GPIOS) {
         return;
     }
-    if (gpio_general(gpio)) {
+    if (fn == GPIO_FUNC_PWM && gpio >= 2u && gpio <= 27u && gpio_fsel(gpio) <= 1u) {
+        gpio_set_fsel(gpio, pwm_pi_claim(gpio));
+    } else if (gpio_general(gpio)) {
         if (gpio_get_dir(gpio)) {
             GPIO_REG((gpio_out_level >> gpio & 1u) ? GPSET0 : GPCLR0) = 1u << gpio;
         }
@@ -547,6 +585,30 @@ void gpio_disable_pulls(uint gpio) {
 }
 void gpio_set_input_enabled(uint gpio, bool enabled) {
     (void)gpio, (void)enabled;
+}
+
+// Pin edges, for DSPi's IR receiver
+
+void gpio_set_irq_enabled(uint gpio, uint32_t event_mask, bool enabled) {
+    if (gpio > 27u || (enabled && !gpio_general(gpio))) {
+        return;
+    }
+    uint32_t bit = 1u << gpio;
+    uint32_t save = save_and_disable_interrupts();
+    if (event_mask & GPIO_IRQ_EDGE_RISE) {
+        GPIO_REG(GPREN0) = enabled ? GPIO_REG(GPREN0) | bit : GPIO_REG(GPREN0) & ~bit;
+    }
+    if (event_mask & GPIO_IRQ_EDGE_FALL) {
+        GPIO_REG(GPFEN0) = enabled ? GPIO_REG(GPFEN0) | bit : GPIO_REG(GPFEN0) & ~bit;
+    }
+    GPIO_REG(GPEDS0) = bit;
+    restore_interrupts(save);
+}
+void gpio_acknowledge_irq(uint gpio, uint32_t event_mask) {
+    (void)event_mask;
+    if (gpio <= 27u) {
+        GPIO_REG(GPEDS0) = 1u << gpio;
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -766,10 +828,9 @@ void flash_range_program(uint32_t flash_offs, const uint8_t *data, size_t count)
 }
 
 // ---------------------------------------------------------------------------------------------------
-// UART, I2C, PWM and GPIO edge interrupts: Control Surfaces and the UART/I2C control interfaces
+// UART and PWM: nothing is received, sent or dimmed. I2C is z4/i2c_pi.c
 
 uart_hw_t pico_shim_uart_hw[2];
-i2c_hw_t pico_shim_i2c_hw[2];
 
 uint uart_init(uart_inst_t *uart, uint baudrate) {
     (void)uart;
@@ -803,53 +864,18 @@ bool uart_is_writable(uart_inst_t *uart) {
     return true;    // bytes written go nowhere
 }
 
-uint i2c_init(i2c_inst_t *i2c, uint baudrate) {
-    (void)i2c;
-    return baudrate;
-}
-void i2c_deinit(i2c_inst_t *i2c) {
-    (void)i2c;
-}
-size_t i2c_get_write_available(i2c_inst_t *i2c) {
-    (void)i2c;
-    return 0;
-}
-size_t i2c_get_read_available(i2c_inst_t *i2c) {
-    (void)i2c;
-    return 0;
-}
-uint8_t i2c_read_byte_raw(i2c_inst_t *i2c) {
-    (void)i2c;
-    return 0;
-}
-void i2c_write_byte_raw(i2c_inst_t *i2c, uint8_t value) {
-    (void)i2c, (void)value;
-}
-void i2c_slave_init(i2c_inst_t *i2c, uint8_t address, i2c_slave_handler_t handler) {
-    (void)i2c, (void)address, (void)handler;
-}
-void i2c_slave_deinit(i2c_inst_t *i2c) {
-    (void)i2c;
-}
-
 void pwm_set_wrap(uint slice_num, uint16_t wrap) {
-    (void)slice_num, (void)wrap;
+    (void)slice_num;
+    pwm_pi_wrap(wrap);
 }
 void pwm_set_clkdiv(uint slice_num, float divider) {
     (void)slice_num, (void)divider;
 }
 void pwm_set_gpio_level(uint gpio, uint16_t level) {
-    (void)gpio, (void)level;
+    pwm_pi_level(gpio, level);
 }
 void pwm_set_enabled(uint slice_num, bool enabled) {
     (void)slice_num, (void)enabled;
-}
-
-void gpio_set_irq_enabled(uint gpio, uint32_t event_mask, bool enabled) {
-    (void)gpio, (void)event_mask, (void)enabled;
-}
-void gpio_acknowledge_irq(uint gpio, uint32_t event_mask) {
-    (void)gpio, (void)event_mask;
 }
 
 // ---------------------------------------------------------------------------------------------------

@@ -2,8 +2,7 @@
 
 #include "pico.h"
 
-// RP2350 GPIO API. The Pi's pins are driven through the broadcom/gpio.h helpers instead, so these
-// only remember the last function and direction set per pin, for code that reads them back.
+// RP2350 GPIO API. What reaches a pin, and when: pico_shim.c.
 typedef enum gpio_function {
     GPIO_FUNC_HSTX = 0,
     GPIO_FUNC_SPI = 1,
@@ -34,8 +33,7 @@ enum gpio_irq_level {
     GPIO_IRQ_EDGE_RISE = 0x8u,
 };
 
-// IO bank 0 edge interrupts (Control Surfaces IR receiver). Enabling records nothing and no edge is
-// ever reported.
+// IO bank 0 edge interrupts (Control Surfaces IR receiver), on the Pi's GPIO bank 0.
 #define IO_IRQ_BANK0 21u
 void gpio_set_irq_enabled(uint gpio, uint32_t event_mask, bool enabled);
 void gpio_acknowledge_irq(uint gpio, uint32_t event_mask);

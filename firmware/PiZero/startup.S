@@ -215,6 +215,7 @@ irq_entry:
     vmsr    fpscr, r0
     pop     {r0-r3, r12, lr}
     rfeia   sp!
+    .weak   fiq_entry                   /* the PWM has its own, z4/pwm_fiq_a32.S */
     fault_stub fiq_entry,    7, 4
 
 fault_common:

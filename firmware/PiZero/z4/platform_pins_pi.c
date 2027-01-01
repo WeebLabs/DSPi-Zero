@@ -44,8 +44,8 @@ bool dspi_platform_pin_pair_valid(uint8_t fn, uint8_t a, uint8_t b) {
     }
 }
 
-// The Pi has no ADC, and its PWM pins are SMI or PCM lines.
+// The Pi has no ADC. PWM is z4/pwm_pi.c's, on any header pin.
 bool dspi_platform_cs_pin_valid(uint8_t cs_type, uint8_t pin) {
     (void)pin;
-    return cs_type != CS_TYPE_POT && cs_type != CS_TYPE_LED_PWM && cs_type != CS_TYPE_AUX_PWM;
+    return cs_type != CS_TYPE_POT;
 }

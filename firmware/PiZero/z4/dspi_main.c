@@ -84,11 +84,10 @@ void z4_i2s_prefill_counts(uint32_t *drains, uint32_t *starts) {
 #define output_rings_idle_pump() ((output_rings_idle_pump)(), z4_delivery_end())
 #define tud_task() z4_tud_task()
 
-// The UART and I2C control interfaces and the control surfaces' pins are not driven on the Pi: their
-// settings are checked, stored and read back, but nothing polls them.
+// The UART and I2C control interfaces are not driven on the Pi: their settings are checked, stored and read
+// back, but nothing polls them.
 #define uart_ctrl_poll() ((void)0)
 #define i2c_ctrl_poll() ((void)0)
-#define control_surfaces_tick() ((void)0)
 
 #define slot_fill_at_target(slot) prefill_done(slot)
 #define i2s_input_discard_queued() prefill_begin()

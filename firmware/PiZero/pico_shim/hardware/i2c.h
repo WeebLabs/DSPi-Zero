@@ -2,8 +2,8 @@
 
 #include "hardware/address_mapped.h"
 
-// RP2350 I2C API, for DSPi's I2C control interface and Control Surfaces display. Two RAM stand-ins
-// that never move a byte: no data to read and no room to write, so DSPi's display pump sees a stall.
+// RP2350 I2C API, for DSPi's Control Surfaces display (i2c1 as a master, on the Pi's BSC1: z4/i2c_pi.c) and
+// its I2C control interface (a target, which never receives a byte here). The registers are plain memory.
 typedef struct {
     io_rw_32 con;
     io_rw_32 tar;
@@ -11,7 +11,7 @@ typedef struct {
     uint32_t _pad0;
     io_rw_32 data_cmd;
     uint32_t _pad1[27];
-    io_ro_32 tx_abrt_source;
+    io_rw_32 tx_abrt_source;
     uint32_t _pad2[5];
     io_ro_32 clr_tx_abrt;
     io_rw_32 enable;

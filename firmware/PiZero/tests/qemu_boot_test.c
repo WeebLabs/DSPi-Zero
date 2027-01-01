@@ -21,6 +21,9 @@
 #include "z4/cpu_meter.h"
 #include "z4/spdif_rx_pi.h"
 #include "z4/card_store.h"
+#include "z4/i2c_pi.h"
+#include "z4/pwm_pi.h"
+#include "control_surfaces.h"
 #include "crc32.h"
 #include "save_policy.h"
 #include "usb_audio.h"
@@ -303,6 +306,53 @@ static void send_kernel(uint32_t size, bool spoil) {
     check(card_install_commit(), "kernel handed over");
 }
 
+// Control surfaces. QEMU has no pulls, but GPSET and GPCLR move an input's level, as a switch would.
+static void pin_level(uint32_t gpio, bool high) {
+    *(volatile uint32_t *)(high ? 0x3F20001Cu : 0x3F200028u) = 1u << gpio;
+}
+static bool pin_high(uint32_t gpio) {
+    return *(volatile uint32_t *)0x3F200034u >> gpio & 1u;
+}
+static void bind_slot(uint8_t slot, CsBinding b) {
+    set(VC_CS_BINDING, slot, &b, sizeof(b));
+}
+static uint32_t slot_result(uint8_t slot) {
+    const uint8_t *out;
+    uint16_t len;
+    if (vc_get(CTRL_SOURCE_USB, VC_CS_STATUS, 0, &out, &len) != VC_OK) {
+        return 0xFFu;
+    }
+    const CsStatusPacket *p = (const void *)out;
+    return p->slot_status[slot] ? p->slot_status[slot] : p->active_mask >> slot & 1u ? 0 : 0xFEu;     // not live
+}
+// How much of 40 ms a pin is high, in tenths of a percent.
+static uint32_t pin_duty(uint32_t gpio) {
+    uint32_t high = 0, all = 0, t0 = board_micros();
+    while (board_micros() - t0 < 40000u) {
+        high += pin_high(gpio);
+        all++;
+    }
+    return high * 1000u / all;
+}
+// run_qemu_boot.sh sets this where QEMU counts instructions for time. Without, a pin's edges wait for the Mac.
+#define EXACT_TIME (*(volatile uint32_t *)0x01F00020u == 1u)
+static bool near(uint32_t v, uint32_t want) {
+    if (!EXACT_TIME) {
+        return v > 5u;
+    }
+    return v + 20u >= want && v <= want + 20u;
+}
+static CsBinding dimmed(uint8_t gpio, uint8_t flags, int16_t percent) {
+    return (CsBinding){.type = CS_TYPE_AUX_PWM, .gpio = {gpio, CS_GPIO_UNUSED}, .flags = flags,
+                       .extras = CS_AUX_X_BOOT_ON | CS_AUX_X_LINEAR, .value = (int16_t)(percent * 256)};
+}
+static float master_db(void) {
+    uint32_t v = get(VC_ROUTE_MASTER_VOLUME, 0);
+    float db;
+    memcpy(&db, &v, 4);
+    return db;
+}
+
 static uint32_t second_run(uint32_t n) {
     switch (n) {
     case 0: {
@@ -318,6 +368,7 @@ static uint32_t second_run(uint32_t n) {
         float db;
         memcpy(&db, &g, 4);
         check(db < -2.9f && db > -3.1f, "the preset's -3 dB is back");
+        check((get(VC_CS_BINDING, 1) & 0xFFu) == CS_TYPE_LED && slot_result(1) == 0, "the LED binding is back");
         setf(VC_ROUTE_MASTER_VOLUME, 0, 0.0f);
         set_alt(1);
         return 600;
@@ -613,7 +664,160 @@ static uint32_t run_step(uint32_t n) {
         set(VC_STORE_SAVE_NOW, 0, &zero, 0);
         return 500;
     case 39:
-        check(card_store_sync() && card().state == CARD_STORE_READY, "all on the card");
+        check(no_card || (card_store_sync() && card().state == CARD_STORE_READY), "all on the card");
+        pin_level(21, true);
+        pin_level(5, true);
+        pin_level(6, true);
+        bind_slot(0, (CsBinding){.type = CS_TYPE_BUTTON, .noun = CS_NOUN_LOUDNESS, .action = CS_ACT_TOGGLE,
+                                 .gpio = {21, CS_GPIO_UNUSED}});
+        return 50;
+    case 40:
+        bind_slot(1, (CsBinding){.type = CS_TYPE_LED, .noun = CS_NOUN_LOUDNESS, .action = CS_ACT_IND_EQUALS,
+                                 .gpio = {26, CS_GPIO_UNUSED}, .value = 1});
+        return 50;
+    case 41:
+        bind_slot(2, (CsBinding){.type = CS_TYPE_ENCODER, .noun = CS_NOUN_MASTER_VOLUME, .action = CS_ACT_STEP,
+                                 .gpio = {5, 6}, .step = 256});
+        return 50;
+    case 42:        // an EEPROM stands in for the display: it takes every byte
+        bind_slot(3, (CsBinding){.type = CS_TYPE_DISPLAY, .gpio = {2, 3}, .index = CS_DISP_MODEL_SSD1306_128X64,
+                                 .value = 0x50});
+        return 700;
+    case 43:
+        for (uint8_t s = 0; s < 4; s++) {
+            check(slot_result(s) == 0, "control %u accepted: %u", s, (unsigned)slot_result(s));
+        }
+        check(!get(VC_DYN_LOUDNESS_ENABLE, 0) && !pin_high(26), "loudness off, LED off");
+        pin_level(21, false);
+        return 100;
+    case 44:
+        pin_level(21, true);
+        return 600;
+    case 45:
+        check((get(VC_DYN_LOUDNESS_ENABLE, 0) & 0xFFu) == 1, "the button turned loudness on");
+        check(pin_high(26), "and the LED: function select %08x", (unsigned)*(volatile uint32_t *)0x3F200008u);
+        pin_level(21, false);
+        return 100;
+    case 46:
+        pin_level(21, true);
+        return 600;
+    case 47:
+        check(!(get(VC_DYN_LOUDNESS_ENABLE, 0) & 0xFFu) && !pin_high(26), "and off again");
+        setf(VC_ROUTE_MASTER_VOLUME, 0, -20.0f);
+        return 100;
+    case 48: case 49: case 50: case 51: case 52: case 53: case 54: case 55: {     // two detents
+        static const uint8_t ab[4] = {1, 0, 2, 3};
+        pin_level(5, ab[n & 3u] >> 1);
+        pin_level(6, ab[n & 3u] & 1);
+        return 20;
+    }
+    case 56: {
+        float db = master_db();
+        check(fabsf(fabsf(db + 20.0f) - 2.0f) < 0.1f, "two encoder steps of 1 dB from -20: %d/10 dB", (int)(db * 10.0f));
+        i2c_pi_status_t i;
+        i2c_pi_status(&i);
+        printf("display: %u transfers, %u bytes, %u aborts, core %u Hz\n", (unsigned)i.transfers, (unsigned)i.bytes,
+               (unsigned)i.aborts, (unsigned)i.core_hz);
+        uint32_t d = get(VC_CS_DISPLAY_STATUS, 0);
+        check((d & 0xFFu) == 2 && i.bytes > 1000 && !i.aborts, "the display is live: state %u", (unsigned)(d & 0xFFu));
+        setf(VC_ROUTE_MASTER_VOLUME, 0, 0.0f);
+        bind_slot(3, (CsBinding){.type = CS_TYPE_DISPLAY, .gpio = {2, 3}, .index = CS_DISP_MODEL_SSD1306_128X64});
+        return 500;
+    }
+    case 57: {      // nothing answers at the panel's own address
+        i2c_pi_status_t i;
+        i2c_pi_status(&i);
+        check((get(VC_CS_DISPLAY_STATUS, 0) & 0xFFu) == 3 && i.aborts, "a display that is not there is reported");
+        bind_slot(3, (CsBinding){.type = CS_TYPE_NONE, .gpio = {CS_GPIO_UNUSED, CS_GPIO_UNUSED}});
+        return 50;
+    }
+    case 58:
+        bind_slot(2, (CsBinding){.type = CS_TYPE_NONE, .gpio = {CS_GPIO_UNUSED, CS_GPIO_UNUSED}});
+        return 50;
+    case 59:
+        bind_slot(0, (CsBinding){.type = CS_TYPE_NONE, .gpio = {CS_GPIO_UNUSED, CS_GPIO_UNUSED}});
+        return 50;
+    case 60:        // dimmed outputs: 25%, 70%, 10% with the sense reversed, and an LED at half brightness
+        bind_slot(4, dimmed(5, 0, 25));
+        return 50;
+    case 61:
+        bind_slot(5, dimmed(14, 0, 70));
+        return 50;
+    case 62:
+        bind_slot(6, dimmed(15, CS_FLAG_INVERT, 10));
+        return 50;
+    case 63:
+        bind_slot(7, (CsBinding){.type = CS_TYPE_LED_PWM, .noun = CS_NOUN_LOUDNESS, .action = CS_ACT_IND_EQUALS,
+                                 .gpio = {27, CS_GPIO_UNUSED}, .value = 0, .base_bright = 50});
+        return 100;
+    case 64: {
+        pwm_pi_status_t a, b;
+        pwm_pi_status(&a);
+        uint32_t t0 = board_micros();
+        uint32_t d[4] = {pin_duty(5), pin_duty(14), pin_duty(15), pin_duty(27)};
+        uint32_t us = board_micros() - t0;
+        pwm_pi_status(&b);
+        uint32_t hz = (uint32_t)((uint64_t)(b.periods - a.periods) * 1000000u / us);
+        printf("PWM: %u Hz, %u edges a period, latest %u ns\n", (unsigned)hz,
+               (unsigned)((b.edges - a.edges) / (b.periods - a.periods + !(b.periods - a.periods))), (unsigned)b.late_ns);
+        for (uint8_t s = 4; s < 8; s++) {
+            check(slot_result(s) == 0, "dimmed output %u accepted: %u", s, (unsigned)slot_result(s));
+        }
+        check(near(d[0], 250) && near(d[1], 700) && near(d[2], 900) && near(d[3], 500),
+              "on for 25, 70, 90 and 50%%: %u %u %u %u tenths", (unsigned)d[0], (unsigned)d[1], (unsigned)d[2],
+              (unsigned)d[3]);
+        check((hz > 2450 && hz < 2650) || !EXACT_TIME, "the rate, 2544 Hz with this timer: %u", (unsigned)hz);
+        set8(VC_DYN_LOUDNESS_ENABLE, 0, 1);
+        int16_t all = 100 * 256;
+        set(VC_CS_AUX_LEVEL, 4, &all, sizeof(all));
+        return 50;
+    }
+    case 65:
+        bind_slot(5, (CsBinding){.type = CS_TYPE_LED, .noun = CS_NOUN_LOUDNESS, .action = CS_ACT_IND_EQUALS,
+                                 .gpio = {14, CS_GPIO_UNUSED}, .value = 0});
+        return 100;
+    case 66: {
+        uint32_t d[4] = {pin_duty(5), pin_duty(14), pin_duty(15), pin_duty(27)};
+        check(d[0] == 1000 && !d[1] && near(d[2], 900) && !d[3], "full on, a plain LED off, 90%%, off: %u %u %u %u",
+              (unsigned)d[0], (unsigned)d[1], (unsigned)d[2], (unsigned)d[3]);
+        bind_slot(6, (CsBinding){.type = CS_TYPE_NONE, .gpio = {CS_GPIO_UNUSED, CS_GPIO_UNUSED}});
+        return 300;     // from before the pins were watched
+    }
+    case 67: {
+        pwm_pi_status_t a, b;
+        pwm_pi_status(&a);
+        uint32_t d = pin_duty(5);
+        pwm_pi_status(&b);
+        check(d == 1000 && a.edges == b.edges, "with no pin part-way the timer stops");
+        check((*(volatile uint32_t *)0x3F200004u >> 15 & 7u) == 0, "a released pin is an input");
+        set8(VC_DYN_LOUDNESS_ENABLE, 0, 0);
+        return 150;
+    }
+    case 68: case 69: case 70:
+        bind_slot((uint8_t)(n == 68 ? 4 : n == 69 ? 5 : 7),
+                  (CsBinding){.type = CS_TYPE_NONE, .gpio = {CS_GPIO_UNUSED, CS_GPIO_UNUSED}});
+        return 50;
+    case 71:        // the PWM block's pin. QEMU has the clock and the pin's function, but no PWM block
+        bind_slot(4, dimmed(12, 0, 50));
+        return 100;
+    case 72: {
+        pwm_pi_status_t a;
+        pwm_pi_status(&a);
+        uint32_t fsel = *(volatile uint32_t *)0x3F200004u >> 6 & 7u, ctl = *(volatile uint32_t *)0x3F1010A0u,
+                 div = *(volatile uint32_t *)0x3F1010A4u;
+        check(slot_result(4) == 0 && a.block_pins == 1u << 12 && fsel == 4, "GPIO 12 is on the PWM block: %u %08x %u",
+              (unsigned)slot_result(4), (unsigned)a.block_pins, (unsigned)fsel);
+        check((ctl & 0x1Fu) == 0x16u && (div & 0xFFFFFFu) == 12u << 12, "its clock is PLLD / 12: %08x %08x", (unsigned)ctl,
+              (unsigned)div);
+        bind_slot(4, (CsBinding){.type = CS_TYPE_NONE, .gpio = {CS_GPIO_UNUSED, CS_GPIO_UNUSED}});
+        return 50;
+    }
+    case 73:
+        check((*(volatile uint32_t *)0x3F200004u >> 6 & 7u) == 0, "and an input when released");
+        set(VC_STORE_SAVE_NOW, 0, &zero, 0);
+        return 500;
+    case 74:
+        check(no_card || card_store_sync(), "the controls are on the card");
         break;
     default:
         return 1000;

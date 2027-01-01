@@ -1346,7 +1346,7 @@ The submodule moves from `release/v1.1.6` to the `v1.1.7` tag. Sections 1 to 32 
 - **Each pass.** `watchdog_update()` runs the Pi's own work (PLLA watchdog and row choice, captures, bench requests, sensors, CPU meter). `watchdog_enable()`, which comes once before the loop, brings USB up.
 - **Audio delivery.** TinyUSB hands over received audio only inside `tud_task()`, so every delivery point runs it. A starting stream restarts the pipeline only at the main loop's own delivery points, not inside a handler that waits for a fade.
 - **External-clock I2S input.** The drain, the prefill's end and the delivery also wait until PLLA follows the master, as before.
-- **Left out.** The UART and I2C control interfaces and the control surfaces are stored but not polled. DSPi's mode never asks for Core 1.
+- **Left out.** The UART and I2C control interfaces and the control surfaces are stored but not polled (control surfaces since done, section 36). DSPi's mode never asks for Core 1.
 
 `main_z4.c` starts the hardware and calls `z4_dspi_run()`, which does not return.
 
@@ -1471,3 +1471,38 @@ On the RP2350 a flash write stops the CPU for up to 45 ms, so DSPi fades its out
 - The card itself held a pass for 84 us at most. It sometimes takes over a second to finish a write (2.5 s was the longest seen). The audio is not affected, but a power cut in that time loses the save.
 - `persist_check.py`, `uac2_stream_check.py`, `smi_check.py` and `pin_assign_check.py` pass on the same image.
 - Not tested: power lost during a save, and a listening test.
+
+## 36. Control surfaces
+
+DSPi's buttons, switches, encoders, LEDs, on/off outputs, IR remote, displays, macros and automations run on the Pi's pins. Dimmed LEDs and outputs are in section 37. DSPi's code is unchanged: its 1 ms tick, which `z4/dspi_main.c` had left out, now runs in the main loop, and the calls below it reach the hardware.
+
+- **Pins.** Any header GPIO from 2 to 27 that nothing else uses. With the default outputs and inputs, GPIO 2, 3, 5, 6, 7, 14, 15, 17, 18, 19, 21, 26 and 27 are free. GPIO 14 and 15 carry the boot log until a control takes them.
+- **Edges for IR.** DSPi's receiver code times every edge in an interrupt. The shim gives it the Pi's GPIO bank 0 interrupt, with rising and falling detection on that pin only.
+- **Displays** are on GPIO 2 and 3, the only I2C pins on the header. DSPi writes one word at a time to the RP2350's I2C block. `z4/i2c_pi.c` collects the words up to their STOP, since the Pi's BSC needs the length of a transfer before it starts, and then runs the transfer from the main loop, a few register accesses each pass, so nothing waits for the bus. A missing acknowledge reaches DSPi as an abort, and it tries again every second.
+- **Refused.** Potentiometers, since the Pi has no ADC. The UART and I2C control interfaces still do nothing.
+
+**Bench request `0x54`** moves an unconnected pin with its own pull resistor, or plays a list of times on it, so the controls can be tested without wiring. `tools/control_surface_check.py` uses it while a tone plays.
+
+**Emulator.** `run_qemu_boot.sh` presses a button that toggles loudness, with an LED following it, turns an encoder, sends a display's start-up and first page to an emulated I2C device that takes every byte, and then addresses one that is not there. The bindings are found again at the second start. QEMU has no pin edges, so IR is not covered there.
+
+**On the board (2027-01-01).** `control_surface_check.py` passes, with no real button, remote or display connected: the button and LED, switch, encoder, a macro on a long press, ten of ten IR frames with and without repeats, and a display that is not there. A tone played throughout with no dry frames or late blocks. Sixteen buttons raise the CPU load from 3.92% to 3.95%. It found one fault the emulator could not: after a missing acknowledge the BSC is still sending its STOP, and stopping it there made a later transfer look finished. `i2c_pi.c` now waits until the block is off the bus.
+
+## 37. Dimmed LEDs and outputs
+
+DSPi's PWM LEDs and dimmable outputs work on any free header pin. `z4/pwm_pi.c` sits under the shim's `hardware/pwm.h`. DSPi sends 4096 levels and is unchanged.
+
+| Pins | Made by | Rate | Steps |
+|---|---|---|---|
+| GPIO 18 or 12, and GPIO 19 or 13 | The Pi's PWM block | 20.35 kHz | 2048 |
+| Every other pin | A timer interrupt | 2.34 kHz | 4095 |
+
+- **PWM block.** It has two channels, and 12 and 18 share one, as 13 and 19 share the other. The first pin to ask gets the channel, and the other falls back to the timer. By default GPIO 12 and 13 carry the I2S clocks, so 18 and 19 are the ones to use. The clock is PLLD / 12 = 41.67 MHz, which nothing retunes and the audio clocks do not touch.
+- **Timer.** The A53's virtual timer raises a fast interrupt (FIQ) at each edge. Nothing in the port masks FIQs, so neither the main loop nor the audio interrupts can delay an edge. The handler wakes about 0.3 us early and waits for the exact tick. An edge less than 1 us after the last is waited for, not given an interrupt of its own. A change takes effect at the start of a period.
+- **Cost.** One interrupt for the start of each period and one for each different level. On the Pi an edge takes about 340 cycles, so eight pins at different levels take 0.72% of the core and one takes 0.16%. The load rises in step with the rate. One timer tick a step, 4.69 kHz, is the fastest that keeps 4095 steps. With every pin fully on or off, the timer stops. The block's pins cost nothing.
+
+**Emulator.** One start in `run_qemu_boot.sh` now runs with QEMU counting instructions for time, so that timer interrupts come when they are due: 25, 70, 90 and 50% measured 25.0, 69.9, 90.0 and 50.1% at 2543 Hz (2544 expected: QEMU's timer ticks at 62.5 MHz, the Pi's at 19.2). QEMU has no PWM block, so for GPIO 12 only the pin's function and its clock setting are checked.
+
+**On the board (2027-01-01).** `control_surface_check.py` passes. GPIO 18 and 19 run at 20345 Hz by the clock manager's counter, and the timer's pins at 2344 Hz. Set to 30, 70, 25 and 90%, they read 29.7, 68.5, 25.3 and 89.6% from 4000 samples of each, which is within the sampling error. The latest edge was 156 ns late. `smi_check.py` and `uac2_stream_check.py 3` pass beside it. The build is installed on the card, and the check passes after a start from it. The board showed two things the emulator could not:
+
+- The Pi starts a `kernel.img` with the A53's timers divided down to 1 MHz, though `CNTFRQ` says 19.2 MHz, so the first run gave 122 Hz. `pwm_pi.c` sets the divider itself.
+- DSPi refuses a second PWM pin 16 away from another, such as 21 beside 5, since they share an output on the RP2350. The shim numbers the slices so that no two pins do.

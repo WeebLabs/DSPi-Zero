@@ -47,6 +47,8 @@
 #include "usb_audio.h"
 
 #include "card_store.h"
+#include "i2c_pi.h"
+#include "pwm_pi.h"
 #include "flash_write.h"
 #include "transient_region.h"
 #include "z4.h"
@@ -705,6 +707,22 @@ static uint16_t sys_reply(tusb_control_request_t const *req, const void **data) 
     return len;
 }
 
+// Bench 0x54's times, played on a pin with its pulls from the main loop.
+static uint16_t pulls_us[256];
+static uint32_t pulls_next, pulls_left, pulls_at;
+static uint8_t pulls_gpio;
+
+static void bench_pulls_poll(void) {
+    if (!pulls_left || (int32_t)(board_micros() - pulls_at) < 0) {
+        return;
+    }
+    bool last = --pulls_left == 0;
+    (last || (pulls_next & 1u) ? gpio_pull_up : gpio_pull_down)(pulls_gpio);
+    if (!last) {
+        pulls_at += pulls_us[pulls_next++];
+    }
+}
+
 bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request_t const *req) {
     static u2_reply_t reply;
     bool in = req->bmRequestType_bit.direction == TUSB_DIR_IN;
@@ -886,6 +904,40 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
             return true;
         }
         return false;
+    }
+    // 0x54: control surfaces with no wiring. OUT sets GPIO wValue's pull (wIndex 0 none, 1 down, 2 up) and so
+    // its level, as a button would; with data, u16 times in us, it plays them as an IR receiver would: low
+    // first, then alternating, then left high. IN returns the pin levels, the I2C master's counters
+    // and the PWM's.
+    if (bench && req->bRequest == 0x54) {
+        static uint32_t out[1 + (sizeof(i2c_pi_status_t) + sizeof(pwm_pi_status_t)) / 4];
+        if (in) {
+            if (stage == CONTROL_STAGE_SETUP) {
+                out[0] = *(volatile uint32_t *)0x3F200034u;
+                i2c_pi_status((i2c_pi_status_t *)&out[1]);
+                pwm_pi_status((pwm_pi_status_t *)&out[1 + sizeof(i2c_pi_status_t) / 4]);
+                return tud_control_xfer(rhport, req, out, req->wLength < sizeof(out) ? req->wLength : sizeof(out));
+            }
+            return true;
+        }
+        if (req->wLength) {
+            if (stage == CONTROL_STAGE_SETUP) {
+                return !pulls_left && req->wLength <= sizeof(pulls_us) &&
+                       tud_control_xfer(rhport, req, pulls_us, req->wLength);
+            }
+            if (stage == CONTROL_STAGE_DATA) {
+                pulls_gpio = (uint8_t)req->wValue;
+                pulls_next = 0;
+                pulls_at = board_micros();
+                pulls_left = req->wLength / 2u + 1u;
+            }
+            return true;
+        }
+        if (stage == CONTROL_STAGE_SETUP) {
+            (req->wIndex == 2 ? gpio_pull_up : req->wIndex == 1 ? gpio_pull_down : gpio_disable_pulls)(req->wValue);
+            return tud_control_status(rhport, req);
+        }
+        return true;
     }
     // 0x46: PLLA (PiZero_PLLA_plan.md phase 1). OUT wValue 1 retunes to row wIndex, 2 drives the unused
     // PCM clock from source wIndex >> 12 with integer divider wIndex & 0xFFF, 3 starts the frequency
@@ -1530,6 +1582,9 @@ void z4_loop_pass(void) {
     }
     shim_smi_pins_poll();
     settings_log_step();
+    i2c_pi_poll();
+    pwm_pi_poll();
+    bench_pulls_poll();
     card_store_poll();
     // A save is done for DSPi before the card has it, so a refusal is reported here, and taken back once
     // the card has accepted the block.

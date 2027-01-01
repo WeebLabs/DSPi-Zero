@@ -27,9 +27,11 @@ cc -O1 -DFATFS_TEST_MKFS=1 -I"$F" -o "$B/mkcard" tests/mkcard.c "$F/ff.c" "$F/ff
 start() {
 LOG=$1
 CARD=$2
+shift 2
 : > "$LOG"
-qemu-system-aarch64 -M raspi3b -display none -monitor none -no-reboot $QEMU_ARGS -serial "file:$LOG" \
+qemu-system-aarch64 -M raspi3b -display none -monitor none -no-reboot $QEMU_ARGS "$@" -serial "file:$LOG" \
     -drive "file=$CARD,if=sd,format=raw" \
+    -device at24c-eeprom,bus=i2c-bus.1,address=0x50,rom-size=32768 \
     -device loader,file="$B/qemu_boot64.bin",addr=0x0,force-raw=on \
     -device loader,file="$B/pizero_z4_qemu.img",addr=0x8000,force-raw=on &
 Q=$!
@@ -48,9 +50,17 @@ grep -q "^PASS" "$LOG"
 dd if=/dev/zero of="$B/blank.img" bs=1048576 count=64 2> /dev/null
 start "${LOG%.log}_blank.log" "$B/blank.img" > /dev/null &
 BLANK=$!
-(start "$LOG" "$B/card.img")
-(start "${LOG%.log}2.log" "$B/card.img")
-wait $BLANK || { cat "${LOG%.log}_blank.log"; exit 1; }
+# And one where an instruction takes 4 ns, so that the PWM's edges come when the timer says.
+"$B/mkcard" "$B/card_exact.img" boot/config_card.txt
+start "${LOG%.log}_exact.log" "$B/card_exact.img" -icount shift=2 \
+    -device loader,addr=0x01F00020,data=1,data-len=4 > /dev/null &
+EXACT=$!
+BAD=0
+(start "$LOG" "$B/card.img") && (start "${LOG%.log}2.log" "$B/card.img") || BAD=1
+wait $BLANK || { cat "${LOG%.log}_blank.log"; BAD=1; }
+wait $EXACT || { cat "${LOG%.log}_exact.log"; BAD=1; }
+[ $BAD -eq 0 ]
+grep "PWM\|^PASS" "${LOG%.log}_exact.log"
 grep "no usable card\|^PASS" "${LOG%.log}_blank.log"
 # What is on the card, read with the host's FatFs: the kernel sent, and a settings file of the right size.
 "$B/mkcard" -x "$B/card.img" kernel.img "$B/card_kernel.img"
@@ -62,4 +72,4 @@ if [ -x /sbin/fsck_msdos ]; then
     dd if="$B/card.img" of="$B/card_part.img" bs=512 skip="$START" 2> /dev/null
     /sbin/fsck_msdos -n "$B/card_part.img"
 fi
-echo "PASS: two starts on one card, one on a blank card"
+echo "PASS: two starts on one card, one on a blank card, one with exact time"
