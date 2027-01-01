@@ -6,6 +6,10 @@
 
 #define MEASURE_RUNS 256u   // runs to find the longest (a preamble's 3 cells) before searching
 #define SEARCH_ERRORS 64u   // failed preambles before the cell length is measured again
+// Runs without a preamble before the cell length is measured again. A subframe has at most 60, so this is
+// over 8 subframes. A cell measured too long, from a gap or at a lower rate, leaves no run that looks like
+// a preamble's first, so SEARCH_ERRORS alone would never end it.
+#define SEARCH_RUNS 512u
 #define MAX_CELL_Q8 (40u << 8)  // the longest cell tracked (32 kHz is 30.5); SPDIF_RING_TAIL covers it
 
 void spdif_decode_reset(spdif_decoder_t *d) {
@@ -19,6 +23,15 @@ static void set_cell(spdif_decoder_t *d, uint32_t cell_q8) {
     d->th[1] = cell_q8 + cell_q8 / 2u;
     d->th[2] = 2u * cell_q8 + cell_q8 / 2u;
     d->th[3] = 3u * cell_q8 + cell_q8 / 2u;
+}
+
+static void measure_again(spdif_decoder_t *d) {
+    set_cell(d, 0);
+    d->longest = 0;
+    d->runs_seen = 0;
+    d->unmatched = 0;
+    d->npre = 0;
+    d->have_first = 0;
 }
 
 static inline uint32_t cells_of(const spdif_decoder_t *d, uint32_t run) {
@@ -45,7 +58,12 @@ static bool search_run(spdif_decoder_t *d, uint32_t run, uint32_t start) {
         if (++d->runs_seen >= MEASURE_RUNS && d->longest >= 3u) {
             set_cell(d, (d->longest << 8) / 3u);
             d->runs_seen = 0;
+            d->unmatched = 0;
         }
+        return false;
+    }
+    if (++d->unmatched > SEARCH_RUNS) {
+        measure_again(d);
         return false;
     }
     uint32_t cells = cells_of(d, run);
@@ -67,6 +85,7 @@ static bool search_run(spdif_decoder_t *d, uint32_t run, uint32_t start) {
                  ((c1 == 1u && c3 == 3u) || (c1 == 3u && c3 == 1u) || (c1 == 2u && c3 == 2u));
     d->npre = 0;
     if (match) {
+        d->unmatched = 0;
         // One preamble's eight cells give the cell to within a few percent, too coarse to place 64 cells.
         // The next preamble, 64 cells on, measures it well enough, and tracking starts there.
         uint32_t span = d->pre[0] + d->pre[1] + d->pre[2] + d->pre[3];
@@ -86,9 +105,7 @@ static bool search_run(spdif_decoder_t *d, uint32_t run, uint32_t start) {
     }
     d->errors++;
     if (++d->runs_seen > SEARCH_ERRORS) {
-        set_cell(d, 0);
-        d->longest = 0;
-        d->runs_seen = 0;
+        measure_again(d);
         return false;
     }
     if (cells == 3u) {     // this run may start the real preamble
@@ -226,6 +243,7 @@ static void lose(spdif_decoder_t *d, uint64_t end) {
     d->npre = 0;
     d->have_first = 0;
     d->runs_seen = 0;
+    d->unmatched = 0;
 }
 
 void spdif_decode_ring(spdif_decoder_t *d, const uint32_t *ring, uint32_t ring_words, uint64_t end,

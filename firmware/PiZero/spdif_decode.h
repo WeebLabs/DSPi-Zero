@@ -31,6 +31,7 @@ typedef struct {
     uint32_t th[4];         // search: 0.5, 1.5, 2.5 and 3.5 cells, the same units
     uint32_t longest;       // search: longest run while measuring
     uint32_t runs_seen;     // search: runs seen while measuring
+    uint32_t unmatched;     // search: runs since the cell was measured or a preamble was found
     uint32_t npre;          // search: runs of a possible preamble so far
     uint32_t pre[4];
     uint32_t pre_at;        // search: low 32 bits of the possible preamble's first edge

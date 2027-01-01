@@ -142,8 +142,71 @@ static int run(uint32_t rate, double jitter_cells, uint32_t frames, uint64_t see
     return bad || checked < frames - 400u;
 }
 
+// Lines that change under a running decoder: each segment is frames of silence at a rate, or a flat line
+// for that many 48 kHz frame times when the rate is 0. The last segment has to be decoded within 10 ms.
+typedef struct {
+    uint32_t rate, frames;
+} segment_t;
+
+static int recover(const char *name, const segment_t *seg, int nseg) {
+    enum { RING_WORDS = 1u << 15, CHUNK = 4096 };
+    static uint32_t ring[RING_WORDS + SPDIF_RING_TAIL];
+    memset(ring, 0, sizeof(ring));
+    sink_t sink = {0};
+    spdif_decoder_t d;
+    spdif_decode_reset(&d);
+    uint32_t level = 0, k = 0, word = 0, before = 0;
+    uint64_t s = 0;
+    double t = 0;       // the end of the current cell, in samples
+    for (int i = 0; i < nseg; i++) {
+        double cell = SAMPLE_HZ / ((seg[i].rate ? seg[i].rate : 48000) * 128.0);
+        for (uint32_t f = 0; f < seg[i].frames; f++) {
+            uint8_t cells[128];
+            uint32_t nc = 0;
+            if (seg[i].rate) {
+                encode(cells, &nc, f % 192 == 0 ? SPDIF_SYNC_B : SPDIF_SYNC_M, 0, &level);
+                encode(cells, &nc, SPDIF_SYNC_W, 0, &level);
+            } else {
+                memset(cells, (int)level, sizeof(cells));
+            }
+            for (int c = 0; c < 128; c++) {
+                t += cell;
+                for (; s < (uint64_t)t; s++) {
+                    word = word << 1 | cells[c];
+                    if (s % 32u == 31u) {
+                        uint32_t at = k++ & (RING_WORDS - 1u);
+                        ring[at] = word;
+                        if (at < SPDIF_RING_TAIL) {
+                            ring[RING_WORDS + at] = word;
+                        }
+                        if (k % CHUNK == 0) {
+                            spdif_decode_ring(&d, ring, RING_WORDS, (uint64_t)k * 32u, emit, &sink);
+                        }
+                    }
+                }
+            }
+            if (i == nseg - 1 && f == seg[i].rate / 100u) {
+                before = d.subframes;
+            }
+        }
+    }
+    uint32_t want = (seg[nseg - 1].frames - seg[nseg - 1].rate / 100u) * 2u, got = d.subframes - before;
+    // The chunk not yet handed over is missing at either end.
+    uint32_t slack = (uint32_t)(CHUNK * 32u / (SAMPLE_HZ / (seg[nseg - 1].rate * 2.0))) + 4u;
+    double hz = d.cell_q8 ? SAMPLE_HZ * 256.0 / (d.cell_q8 * 128.0) : 0;
+    bool ok = got + slack >= want && fabs(hz / seg[nseg - 1].rate - 1) < 0.01;
+    printf("%s: %u of %u subframes after 10 ms, rate %.0f Hz, %s\n", name, got, want, hz, ok ? "ok" : "FAILED");
+    return !ok;
+}
+
 int main(void) {
     int fail = 0;
+    fail |= recover("a flat line, then 48 kHz", (segment_t[]){{0, 480}, {48000, 4800}}, 2);
+    fail |= recover("a gap while the cell is measured", (segment_t[]){{48000, 1}, {0, 2}, {48000, 4800}}, 3);
+    fail |= recover("a source unplugged and plugged in", (segment_t[]){{48000, 960}, {0, 4800}, {48000, 4800}}, 3);
+    fail |= recover("48 kHz to 96 kHz", (segment_t[]){{48000, 960}, {96000, 9600}}, 2);
+    fail |= recover("96 kHz to 44.1 kHz", (segment_t[]){{96000, 1920}, {44100, 4410}}, 2);
+    fail |= recover("44.1 kHz to 192 kHz", (segment_t[]){{44100, 960}, {192000, 19200}}, 2);
     uint32_t rates[] = {44100, 48000, 96000};
     for (int i = 0; i < 3; i++) {
         fail |= run(rates[i], 0.0, 2000, 1);
