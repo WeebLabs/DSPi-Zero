@@ -38,6 +38,8 @@
 #define CM_MASH1 (1u << 9)
 #define CM_GPCTL(n) (0x3F101070u + 8u * (n))     // GPCLK n on GPIO 4 + n
 #define CM_GPDIV(n) (0x3F101074u + 8u * (n))
+#define CM_PWMCTL 0x3F1010A0u
+#define CM_PWMDIV 0x3F1010A4u
 #define GPFSEL0 0x3F200000u
 
 #define DMA_BASE 0x3F007000u
@@ -75,6 +77,7 @@ static uint32_t last_us;
 static uint32_t l_refresh_at;
 static uint32_t source = SMI_SRC_PLLA;     // the preferred source; PLLD is the fallback (PLLA plan phase 6)
 static uint32_t mck_mult, mck_ctl, mck_div;     // MCK: multiplier (0 = off) and what its GPCLK was given
+static uint32_t pwm_mult, clock_sets;
 static uint32_t mck_gp;                         // MCK's GPCLK: 0 (GPIO 4) or 1 (GPIO 5)
 
 static uint32_t micros(void) {
@@ -137,6 +140,18 @@ static void mck_apply(void) {
     mck_div = div;
 }
 
+static void pwm_clock_apply(void) {
+    if (!pwm_mult) {
+        return;
+    }
+    uint32_t div = st.div_q8 * (SMI_FRAME_WORDS * CYCLE_CLOCKS * 16u / pwm_mult);
+    uint32_t ctl = (REG(CM_SMICTL) & 15u) | ((div & 0xFFFu) ? CM_MASH1 : 0u);
+    cm_stop(CM_PWMCTL);
+    REG(CM_PWMDIV) = CM_PASSWD | div;
+    REG(CM_PWMCTL) = CM_PASSWD | ctl;
+    REG(CM_PWMCTL) = CM_PASSWD | ctl | CM_ENAB;
+}
+
 // 256 fs words of CYCLE_CLOCKS clocks each. From PLLA the divider is an integer (PiZero_PLLA_plan.md).
 // From PLLD the fraction is dithered by MASH 1, so the average is exact to the 1/256 step (about 70 ppm
 // at worst here). A move between PLLA rows is live, so the clock never waits for a lock here.
@@ -151,6 +166,9 @@ static void clock_set(uint32_t freq) {
         ctl = CM_SRC_PLLD | CM_MASH1;
     }
     // CM_SMI's MASH bit reads back set whatever is written; with DIVF 0 it never dithers.
+    if (pwm_mult) {
+        cm_stop(CM_PWMCTL);     // together with the SMI, so that they stay in step
+    }
     cm_stop(CM_SMICTL);
     REG(CM_SMIDIV) = CM_PASSWD | ((div >> 8) & 15u) << 12 | (div & 255u) << 4;     // DIVI 15:12, DIVF 11:4
     REG(CM_SMICTL) = CM_PASSWD | ctl;
@@ -158,6 +176,8 @@ static void clock_set(uint32_t freq) {
     pll_out_set_in_use(plla);
     st.div_q8 = div;
     st.freq = freq;
+    clock_sets++;
+    pwm_clock_apply();
     mck_apply();
 }
 
@@ -356,6 +376,17 @@ void smi_out_mck(uint32_t mult) {
     irq_global_restore(save);
 }
 
+void smi_out_pwm_clock(uint32_t mult) {
+    uint32_t save = irq_global_disable();
+    pwm_mult = mult;
+    pwm_clock_apply();
+    irq_global_restore(save);
+}
+
+uint32_t smi_out_clock_sets(void) {
+    return clock_sets;
+}
+
 uint32_t smi_out_source(void) {
     return (REG(CM_SMICTL) & 15u) == CM_SRC_PLLA ? SMI_SRC_PLLA : SMI_SRC_PLLD;
 }
@@ -368,6 +399,16 @@ uint32_t smi_out_frames(void) {
     uint32_t f = st.frames;
     irq_global_restore(save);
     return f;
+}
+
+uint32_t smi_out_position(void) {
+    uint32_t save = irq_global_disable();
+    if (st.running) {
+        track();
+    }
+    uint32_t p = st.frames * SMI_FRAME_WORDS + word_rem;
+    irq_global_restore(save);
+    return p;
 }
 
 // For USB feedback: consumption in slot-0 I2S ring words (2 a frame), word-precise from the DMA position.

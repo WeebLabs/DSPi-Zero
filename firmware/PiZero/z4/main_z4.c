@@ -25,6 +25,7 @@
 #include "usb_descriptors.h"
 
 #include "pico/audio_i2s_multi.h"
+#include "pico/audio_pwm_multi.h"
 #include "pico/audio_spdif.h"
 #include "hardware/flash.h"
 #include "hardware/sync.h"
@@ -565,6 +566,10 @@ static void fill_dspi_stats(z4_stats_t *z) {
         audio_i2s_instance_t *inst = i2s_instance_ptrs[0];
         z->slot0_underrun_frames = inst ? inst->underrun_frames : 0;
         z->slot0_drop_frames = inst ? inst->drop_frames : 0;
+    } else if (output_types[0] == OUTPUT_TYPE_PWM) {
+        audio_pwm_instance_t *inst = pwm_instance_ptrs[0];
+        z->slot0_underrun_frames = inst ? inst->underrun_frames : 0;
+        z->slot0_drop_frames = inst ? inst->drop_frames : 0;
     } else {
         audio_spdif_instance_t *inst = spdif_instance_ptrs[0];
         z->slot0_underrun_frames = inst ? inst->underrun_frames : 0;
@@ -723,6 +728,76 @@ static void bench_pulls_poll(void) {
     if (!last) {
         pulls_at += pulls_us[pulls_next++];
     }
+}
+
+// Bench 0x56: watches the PWM slot's pins and one SMI pin for about a millisecond from the main loop, while
+// one marked frame goes low on all of them (shim_pwm_status()).
+typedef struct {
+    pwm_out_status_t slot;
+    uint32_t captures;
+    uint32_t samples, high[2];      // of the left and the right pin, up to the marked frame
+    int32_t rise_ns[2];             // when each rose after it, against the SMI pin; INT32_MIN for not seen
+    uint32_t longest_ns;            // the longest gap between two samples
+} pwm_bench_t;
+static pwm_bench_t pwm_bench;
+static volatile uint32_t pwm_bench_pin;     // the SMI pin, 0 for none asked
+
+static uint32_t cycles_now(void) {
+    uint32_t c;
+    __asm__ volatile("mrc p15, 0, %0, c9, c13, 0" : "=r"(c));
+    return c;
+}
+
+static void bench_pwm_poll(void) {
+    uint32_t gpio = pwm_bench_pin;
+    if (!gpio) {
+        return;
+    }
+    pwm_bench_pin = 0;
+    pwm_bench_t b = {.captures = pwm_bench.captures + 1u, .rise_ns = {INT32_MIN, INT32_MIN}};
+    shim_pwm_status(&b.slot, true);
+    // Cycles at 1 GHz: longer than any output is low in a plain frame, and shorter than the marked one at 96 kHz.
+    const uint32_t gap = 7000u;
+    uint32_t bit[3] = {1u << (b.slot.pins & 31u), 1u << (b.slot.pins >> 8 & 31u), 1u << (gpio & 31u)};
+    uint32_t fell[3], rose[3] = {0}, seen = 0, high[2] = {0}, n = 0, longest = 0;
+    uint32_t us = board_micros(), t0 = cycles_now(), last = t0;
+    fell[0] = fell[1] = fell[2] = t0;
+    while (last - t0 < 1000000u && seen != 7u) {
+        uint32_t v = *(volatile uint32_t *)0x3F200034u, t = cycles_now();
+        longest = t - last > longest ? t - last : longest;
+        if (t - last > 500u) {
+            fell[0] = fell[1] = fell[2] = t;    // an interrupt: what the pins did meanwhile is not known
+        }
+        last = t;
+        if (!seen) {
+            n++;
+            high[0] += (v & bit[0]) != 0;
+            high[1] += (v & bit[1]) != 0;
+            if (v & (bit[0] | bit[1])) {        // so that the marked frame is not counted
+                b.samples = n;
+                b.high[0] = high[0];
+                b.high[1] = high[1];
+            }
+        }
+        for (uint32_t i = 0; i < 3u; i++) {
+            if (v & bit[i]) {
+                if (t - fell[i] > gap && !(seen >> i & 1u)) {
+                    seen |= 1u << i;
+                    rose[i] = t;
+                }
+                fell[i] = t;
+            }
+        }
+    }
+    us = board_micros() - us;
+    const uint32_t per_us = (last - t0 + us / 2u) / us;
+    b.longest_ns = longest * 1000u / per_us;
+    for (uint32_t i = 0; i < 2u && seen >> 2; i++) {
+        if (seen >> i & 1u) {
+            b.rise_ns[i] = (int32_t)(rose[i] - rose[2]) * 1000 / (int32_t)per_us;
+        }
+    }
+    pwm_bench = b;
 }
 
 bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request_t const *req) {
@@ -941,6 +1016,22 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
         }
         return true;
     }
+    // 0x56: the PWM output slot. OUT asks for a capture against SMI pin wValue; IN returns its status now and
+    // the last capture (pwm_bench_t).
+    if (bench && req->bRequest == 0x56) {
+        static pwm_bench_t out;
+        if (stage != CONTROL_STAGE_SETUP) {
+            return true;
+        }
+        if (!in) {
+            pwm_bench_pin = req->wValue;
+            return tud_control_status(rhport, req);
+        }
+        out = pwm_bench;
+        shim_pwm_status(&out.slot, false);
+        return tud_control_xfer(rhport, req, &out, req->wLength < sizeof(out) ? req->wLength : sizeof(out));
+    }
+
     // 0x55: DSPi's UART control interface, with the UART looped back. OUT wValue 0 stores part of a request at
     // offset wIndex, 1 sends its first wIndex bytes, or with 0 only listens, 2 ends the test, and 3 is 1
     // without the loop, to another DSPi wired to GPIO 14 and 15. IN returns the counters (wValue 0), or what DSPi sent back, from offset wIndex (wValue 1).
@@ -1234,6 +1325,12 @@ static void feedback_measure(void) {
         if (inst && inst->ring) {
             fill_frames = inst->snap_produced_frames - inst->snap_consumed_frames;
         }
+    } else if (output_types[0] == OUTPUT_TYPE_PWM) {
+        audio_pwm_instance_t *inst = pwm_instance_ptrs[0];
+        if (!inst || !inst->ring || !inst->enabled) {
+            return;     // as DSPi's own hook: nothing plays, so there is nothing to follow
+        }
+        fill_frames = inst->snap_produced_frames - inst->snap_consumed_frames;
     } else {
         audio_spdif_instance_t *inst = spdif_instance_ptrs[0];
         if (inst && inst->ring) {
@@ -1619,6 +1716,7 @@ void z4_loop_pass(void) {
     i2c_pi_poll();
     pwm_pi_poll();
     bench_pulls_poll();
+    bench_pwm_poll();
     uart_ctrl_pi_poll();
     card_store_poll();
     // A save is done for DSPi before the card has it, so a refusal is reported here, and taken back once

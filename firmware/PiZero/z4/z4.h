@@ -5,6 +5,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "pwm_audio_pi.h"
+
 // main_z4.c, called from DSPi's main.c through the macros in dspi_main.c
 void z4_loop_begin(void);       // after core0_init(), before the first pass: brings USB up
 void z4_loop_pass(void);        // the head of each pass
@@ -26,3 +28,15 @@ uint32_t shim_output_clock(void);   // frames played at the output rate, from th
 void shim_smi_start(void);          // start every output on the SMI
 void shim_smi_pins_poll(void);      // follow a BCK pin change
 uint32_t shim_smi_snapshot(uint16_t *out, uint32_t n);  // bench: n composed frames, returns the first
+void shim_pwm_compose(uint32_t frame, uint32_t n);      // the PWM slot's pulses, with the SMI's frames
+
+typedef struct {
+    pwm_audio_status_t hw;
+    uint32_t running;       // bit 0 set up, 1 playing, 2 in step with the SMI; bits 8 up: DSPi's AUDIO_PWM_MODE_*
+    uint32_t pins;          // left, and right << 8
+    uint32_t pulses;        // a frame
+    uint32_t underruns;     // frames
+    uint32_t late;          // writes that came after the composer had read past them
+    uint32_t cycles;        // CPU cycles in the composer, wrapping
+} pwm_out_status_t;
+void shim_pwm_status(pwm_out_status_t *out, bool mark);

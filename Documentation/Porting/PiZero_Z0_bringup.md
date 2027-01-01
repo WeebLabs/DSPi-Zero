@@ -1354,7 +1354,7 @@ The submodule moves from `release/v1.1.6` to the `v1.1.7` tag. Sections 1 to 32 
 
 - **Vendor requests** go to DSPi's `vendor/` pages. The page is in `wIndex`'s high byte. The bench requests (0x40 to 0x52) go to the device instead of the vendor interface and are as they were: their `wIndex` is an argument, not a page. `SYS.PLATFORM` still carries the board byte for a host that asks for 8 bytes, and `SYS.SYSTEM_STATUS` the VideoCore's clock, voltage and temperature.
 - **Rings** take separate left and right samples. What the composer reads is the same.
-- **PWM output slots** do not exist on the Pi. DSPi refuses the type because the shim offers no rate for it.
+- **PWM output slots** are in section 40.
 - **The LED** blinks as DSPi's does, every 500 ms, and no longer faster while streaming.
 - **CPU meter.** An idle pass is longer than it was, so a pass under 6 us (was 3 us) counts as polling.
 - **Presets** still live in RAM and are lost at power-off (since solved, section 34).
@@ -1479,7 +1479,7 @@ DSPi's buttons, switches, encoders, LEDs, on/off outputs, IR remote, displays, m
 - **Pins.** Any header GPIO from 2 to 27 that nothing else uses. With the default outputs and inputs, GPIO 2, 3, 5, 6, 7, 14, 15, 17, 18, 19, 21, 26 and 27 are free. GPIO 14 and 15 carry the boot log until a control takes them.
 - **Edges for IR.** DSPi's receiver code times every edge in an interrupt. The shim gives it the Pi's GPIO bank 0 interrupt, with rising and falling detection on that pin only.
 - **Displays** are on GPIO 2 and 3, the only I2C pins on the header. DSPi writes one word at a time to the RP2350's I2C block. `z4/i2c_pi.c` collects the words up to their STOP, since the Pi's BSC needs the length of a transfer before it starts, and then runs the transfer from the main loop, a few register accesses each pass, so nothing waits for the bus. A missing acknowledge reaches DSPi as an abort, and it tries again every second.
-- **Refused.** Potentiometers, since the Pi has no ADC. The UART control interface is in section 38. The I2C one still does nothing.
+- **Refused.** Potentiometers, since the Pi has no ADC. The UART control interface is in section 38. The I2C one is left out for now (section 39).
 
 **Bench request `0x54`** moves an unconnected pin with its own pull resistor, or plays a list of times on it, so the controls can be tested without wiring. `tools/control_surface_check.py` uses it while a tone plays.
 
@@ -1522,3 +1522,57 @@ An external controller can drive DSPi over a UART on GPIO 14 (TX) and 15 (RX), 8
 **On the board (2027-01-01).** `uart_control_check.py` passes at 9600, 115200 and 1000000 baud. Every parameter read over the UART matches USB, and took 72 ms at 1000000 baud, 57 of them on the wire. 91, 613 and 650 requests in a row were all answered, with no framing or overrun errors, while a tone played with no dry frames or late blocks. Every parameter was also written back in one request. That test does not use the pins.
 
 `uart_control_check.py --wired` does: the Pi asks another DSPi, an RP2040 on v1.1.7, over GPIO 14 and 15, and its answers are compared with its own USB. It passes at the same three rates: all 5692 bytes of parameters match, and 94, 743 and 806 requests in a row were answered with none wrong and no framing or overrun errors. The Pi only asked in that test. DSPi on the Pi answering a controller over the wires has not been tried. The build is installed on the card, and passes after a start from it.
+
+## 39. I2C control interface: left out for now
+
+Decided 2027-01-01. DSPi checks, stores and reports the setting, but no controller can reach the port over I2C. If it is switched on, `XPORT.STATUS` says it is live, and it still answers nothing. The UART interface (section 38) carries the same commands.
+
+- **The Pi's I2C target block does not fit DSPi's protocol.** By chapter 11 of Broadcom's BCM2835 datasheet it cannot stretch the clock, and has no interrupt for a START or STOP. DSPi's driver needs both: it answers "busy" until a reply is ready, and takes the end of a request from the STOP. Without them the two kinds of reply could get mixed up. The block is also only on GPIO 18 and 19, which DSPi counts as the same I2C instance as a display on 2 and 3.
+- **A target in software on Core 1** would meet the protocol on any pins. Watching the pins all the time takes a whole core, which was ruled out.
+- **If it is taken up again,** Core 1 could sleep and be woken by a pin interrupt at each START. Still to be shown: that it wakes in time at 400 kHz, and that its pin reads do not slow the I2S input, which reads the same register. Both cores would change the pin function registers, so those writes would need a lock.
+
+## 40. PWM output slot
+
+One output slot can be DSPi's PWM type: each of two pins carries a pulse train whose average is the sound, so a simple filter takes the place of a DAC. DSPi's code is unchanged.
+
+- **Pins.** Left and right are GPIO 18 and 19, or 12 and 13, in either order. They are the only pins of the Pi's PWM block. By default 12 and 13 carry the I2S clocks, so 18 and 19 are the ones to use. The block has two channels, so DSPi refuses a second PWM slot.
+- **Pulses.** 8 a frame at 44.1 and 48 kHz and 4 at 96 kHz, which is 353 or 384 kHz, in 192 steps.
+- **In time with the other outputs.** The block runs from the SMI's clock source at a fixed fraction of the SMI's clock, so nothing that trims or moves the PLL can pull them apart. The stream starts at a known SMI frame, and the SMI's composer then fills its ring in the same interrupt, frame for frame (`z4/pwm_audio_pi.c`, and the shim's `audio_pwm_*`).
+- **Modulator** (`z4/pwm_audio_mod.c`). DSPi's own makes centred pulses, which this block cannot, so a pulse here ends where the signal, drawn as a smooth curve between the samples, says it should at that moment. The curve and the noise shaper are DSPi's. It serves all three of DSPi's quality levels, so that setting changes nothing here.
+- **Start and stop.** The pins ramp between low and half over 20 ms, as on the RP2350, so that a coupling capacitor does not thump.
+- **Dimmed pins on the block** (section 37) move to the timer while the slot runs.
+- **Cost.** Nothing while no slot is PWM. No polling, and no work on Core 1.
+- **Latency.** DSPi does not allow PWM with its 0.67, 1 and 2 ms options.
+
+`tests/pwm_audio_mod_test.py` compiles the modulator for the Mac and works out the spectrum of its exact pulse edges up to 20 kHz. Distortion and noise together, below full scale:
+
+| Rate | 1 kHz, full scale | 1 kHz, -60 dB | 9.5 kHz, -1 dB | 18 + 19 kHz |
+|---|---|---|---|---|
+| 44.1 kHz | -97.5 dB | -97.4 dB | -97.1 dB | -91.8 dB |
+| 48 kHz | -98.1 dB | -99.6 dB | -99.4 dB | -94.6 dB |
+| 96 kHz | -99.7 dB | -99.6 dB | -99.6 dB | -93.0 dB |
+
+DSPi's own figures are -104 dB or better on High and -58 dB at 10 kHz on Medium. More steps would gain about 5 dB, but would need a different step count each time the PLL changes its multiplier, and a click with it. The treble falls 1.2 dB at 18 kHz and 48 kHz, as DSPi's does. These are the pulses' own limits. The Pi's 3.3 V supply, which sets the height of every pulse, adds its own noise to them.
+
+**Bench request `0x56`** reads the slot's state, times the PWM pins against an S/PDIF pin by sending one marked frame low on both, and measures how long each pin is high. `tools/pwm_output_check.py` uses it, with nothing connected.
+
+**Emulator.** `run_qemu_boot.sh` makes slot 1 a PWM output beside a dimmed pin, moves and swaps its pins, runs it at all three rates, compares the pulses' average with what the pipeline put out, and makes it S/PDIF again. QEMU has no PWM block and no paced DMA, so the pulses are read from the ring.
+
+**On the board (2027-01-01).** `pwm_output_check.py` passes, from RAM and with nothing connected to the pins:
+
+- Both pins read 48.7% high in silence. Each follows its own channel, also with the two swapped.
+- At 44.1, 48 and 96 kHz and after four starts at each, the PWM pins are at most 0.5 us from the S/PDIF pin. `SMI_FIFO_WORDS` in `pwm_audio_pi.c` was set from this measurement.
+- No dry frames or late writes while a tone played.
+
+| While the slot plays | Cycles a frame | Of a 1 GHz core |
+|---|---|---|
+| 44.1 kHz | 565 | 2.5% |
+| 48 kHz | 565 | 2.7% |
+| 96 kHz | 344 | 3.3% |
+| 96 kHz, silence | 43 | 0.4% |
+
+`smi_check.py`, `control_surface_check.py` and `uac2_stream_check.py 2` pass on the same build.
+
+The first build had both pins low on most starts, which the emulator could not show. Its set-up wrote the block's registers before the block's clock ran, and some writes were lost. Now the clock starts first, and every register is read back and written again if it did not hold. None has needed a second write since. The block's gap flags (STA bits 4 and 5) come and go from start to start and mean nothing here: with them set in nearly every poll, the pins did not move against S/PDIF over several seconds.
+
+The build is installed on the card, and the check passes after a start from it. Not tested: the sound through a filter.

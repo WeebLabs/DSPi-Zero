@@ -24,6 +24,8 @@
 #include "z4/i2c_pi.h"
 #include "z4/pwm_pi.h"
 #include "z4/uart_ctrl_pi.h"
+#include "z4/pwm_audio_mod.h"
+#include "z4/z4.h"
 #include "control_surfaces.h"
 #include "crc32.h"
 #include "save_policy.h"
@@ -47,6 +49,37 @@ void __wrap_pcm_capture_start(pcm_capture_fn fn) {
     (void)fn;
 }
 void __wrap_i2s_input_pi_enable(void) {}
+
+// The PWM slot's stream: QEMU would run its endless DMA at once. The SMI's composer does not run either, so
+// its part of the slot runs here, up to the output clock, and the pulses' average is the sound on the pins.
+static const uint32_t *pulse_ring;
+static uint32_t pulse_starts;
+static float pulse_peak[2];         // of GPIO 12 or 18, and 13 or 19
+void __wrap_pwm_audio_start(const uint32_t *ring, uint32_t duty) {
+    (void)duty;
+    pulse_ring = ring;
+    pulse_starts++;
+}
+static void pulses_poll(void) {
+    static uint32_t done;
+    pwm_out_status_t s;
+    shim_pwm_status(&s, false);
+    for (uint32_t now = shim_output_clock(); done != now;) {
+        uint32_t n = now - done < 32u ? now - done : 32u;
+        shim_pwm_compose(done, n);
+        for (uint32_t f = done; pulse_ring && s.pulses && f != done + n; f++) {
+            for (uint32_t c = 0; c < 2; c++) {
+                uint32_t sum = 0;
+                for (uint32_t k = 0; k < s.pulses; k++) {
+                    sum += pulse_ring[(f % PWM_AUDIO_RING_FRAMES * s.pulses + k) * 2u + c];
+                }
+                float v = fabsf((float)sum / (float)s.pulses / (PWM_AUDIO_STEPS / 2u) - 1.0f) / PWM_AUDIO_DEPTH;
+                pulse_peak[c] = v > pulse_peak[c] && s.running >> 8 == 1u ? v : pulse_peak[c];
+            }
+        }
+        done += n;
+    }
+}
 
 // The card, which the test can have refuse its writes.
 static bool card_refuses;
@@ -195,6 +228,7 @@ static uint32_t peak_max[2], passes, good_fills;
 static void observe(bool restart) {
     if (restart) {
         peak_max[0] = peak_max[1] = passes = good_fills = 0;
+        pulse_peak[0] = pulse_peak[1] = 0;
     }
     for (uint32_t o = 0; o < 2; o++) {
         uint32_t p = global_status.peaks[NUM_INPUT_CHANNELS + o];
@@ -224,6 +258,35 @@ static void check_audio(const char *what, uint32_t rate) {
     check(l > 14000 && l < 19000 && r > 7000 && r < 9500, "%s: output peaks %u %u", what, (unsigned)l, (unsigned)r);
     check(good_fills > passes / 2u, "%s: slot 1's ring in range on %u of %u passes, %d frames now", what,
           (unsigned)good_fills, (unsigned)passes, (int)output_ring_fill_signed(0));
+}
+
+// run_qemu_boot.sh sets this where QEMU counts instructions for time. Without, a pin's edges wait for the Mac.
+#define EXACT_TIME (*(volatile uint32_t *)0x01F00020u == 1u)
+static bool near_level(uint32_t a, uint32_t b) {
+    // A frame's few pulses are rounded to whole steps, and a block the emulator lost makes the curve overshoot.
+    uint32_t off = EXACT_TIME ? 7u : 15u;
+    return a * 100u > b * (100u - off) && a * 100u < b * (100u + off);
+}
+// The PWM slot plays what the pipeline put out, with `left` on the first (0) or second pin of each channel pair.
+static void check_slot1(const char *what, uint32_t rate) {
+    check(audio_state.freq == rate && sync_started && !preset_loading && out_peak(0) > 1000, "%s: playing at %u Hz", what,
+          (unsigned)audio_state.freq);
+    check(good_fills > passes / 2u, "%s: slot 1's ring in range on %u of %u passes, %d frames now", what,
+          (unsigned)good_fills, (unsigned)passes, (int)output_ring_fill_signed(0));
+}
+static void check_pwm(const char *what, uint32_t rate, uint32_t pulses, uint32_t left) {
+    pwm_out_status_t s;
+    check_slot1(what, rate);
+    shim_pwm_status(&s, false);
+    uint32_t l = (uint32_t)(pulse_peak[left] * 32767.0f), r = (uint32_t)(pulse_peak[!left] * 32767.0f);
+    check((s.running & 3u) == 3u && s.running >> 8 == 1u && s.pulses == pulses, "%s: playing, %u pulses a frame: %x", what,
+          (unsigned)s.pulses, (unsigned)s.running);
+    check(near_level(l, out_peak(0)) && near_level(r, out_peak(1)), "%s: on the pins %u %u, from the pipeline %u %u", what,
+          (unsigned)l, (unsigned)r, (unsigned)out_peak(0), (unsigned)out_peak(1));
+}
+static uint8_t pwm_old_pin[2];
+static uint32_t pin_function(uint32_t gpio) {
+    return *(volatile uint32_t *)(0x3F200000u + 4u * (gpio / 10u)) >> 3u * (gpio % 10u) & 7u;
 }
 
 static uint32_t step, wait_until_ms;
@@ -337,8 +400,6 @@ static uint32_t pin_duty(uint32_t gpio) {
     }
     return high * 1000u / all;
 }
-// run_qemu_boot.sh sets this where QEMU counts instructions for time. Without, a pin's edges wait for the Mac.
-#define EXACT_TIME (*(volatile uint32_t *)0x01F00020u == 1u)
 static bool near(uint32_t v, uint32_t want) {
     if (!EXACT_TIME) {
         return v > 5u;
@@ -582,7 +643,7 @@ static uint32_t run_step(uint32_t n) {
         check_audio("USB after I2S", 48000);
         {
             uint8_t pwm = OUTPUT_TYPE_PWM;
-            refuse8(VC_OUTPUT_TYPE, 3, pwm, VC_ERR_STATE);
+            refuse8(VC_OUTPUT_TYPE, 3, pwm, VC_ERR_PIN_INVALID);    // GPIO 11 is not the PWM block's
         }
         // tools/pin_assign_check.py's moves and refusals.
         set8(VC_INPUT_I2S_RX_ENABLE, 0, 0);
@@ -905,8 +966,81 @@ static uint32_t run_step(uint32_t n) {
         check(r[4].whole && r[4].type == 0x40, "a change over USB is reported: %x, %u bytes", (unsigned)r[4].type,
               (unsigned)r[4].len);
         check(!(get(VC_XPORT_STATUS, 0) & 0xFF00u), "and it is off again, with the log back");
-        break;
+        // Slot 1 as a PWM output, with a dimmed pin on the PWM block before it.
+        set8(VC_OUTPUT_TYPE, 2, OUTPUT_TYPE_SPDIF);
+        set_alt(1);
+        return 1000;
     }
+    case 82:
+        set8(VC_CLOCK_I2S_BCK_PIN, 0, 22);
+        bind_slot(4, dimmed(12, 0, 50));
+        return 100;
+    case 83:
+        check(pin_function(12) == 4, "GPIO 12 is dimmed by the block");
+        pwm_old_pin[0] = (uint8_t)get(VC_OUTPUT_PIN, 0);
+        pwm_old_pin[1] = (uint8_t)get(VC_OUTPUT_PIN, 1);
+        set8(VC_OUTPUT_PIN, 0, 18);
+        set8(VC_OUTPUT_TYPE, 0, OUTPUT_TYPE_PWM);
+        return 1000;
+    case 84: {
+        pwm_pi_status_t a;
+        pwm_pi_status(&a);
+        check(output_types[0] == OUTPUT_TYPE_PWM && pin_function(18) == 2 && pin_function(19) == 2, "slot 1 is PWM on 18 and 19: %u %u %u",
+              output_types[0], (unsigned)pin_function(18), (unsigned)pin_function(19));
+        check(!a.block_pins && pin_function(12) == 1 && slot_result(4) == 0, "GPIO 12 is dimmed by the timer: %u %x",
+              (unsigned)pin_function(12), (unsigned)a.block_pins);
+        check_pwm("PWM", 48000, 8, 0);
+        refuse8(VC_OUTPUT_TYPE, 1, OUTPUT_TYPE_PWM, VC_ERR_PIN_INVALID);
+        bind_slot(4, (CsBinding){.type = CS_TYPE_NONE, .gpio = {CS_GPIO_UNUSED, CS_GPIO_UNUSED}});
+        return 50;
+    }
+    case 85:
+        set8(VC_OUTPUT_PIN, 1, 13);
+        refuse8(VC_OUTPUT_TYPE, 1, OUTPUT_TYPE_PWM, VC_ERR_PIN_IN_USE);     // the block plays one slot
+        set8(VC_OUTPUT_PIN, 1, pwm_old_pin[1]);
+        set8(VC_OUTPUT_PWM_LEVEL, 0, OUTPUT_PWM_LEVEL_HIGH);
+        set8(VC_OUTPUT_PIN, 0, 13);
+        return 1000;
+    case 86:
+        check(get(VC_OUTPUT_PIN_R, 0) == 12 && pin_function(13) == 4 && pin_function(12) == 4 && !pin_function(18) && !pin_function(19),
+              "moved to 13 and %u: %u %u, %u %u", (unsigned)get(VC_OUTPUT_PIN_R, 0), (unsigned)pin_function(13),
+              (unsigned)pin_function(12), (unsigned)pin_function(18), (unsigned)pin_function(19));
+        check_pwm("PWM moved", 48000, 8, 1);
+        set_alt(0);
+        set_rate(96000);
+        set_alt(1);
+        return 1300;
+    case 87:
+        check_pwm("PWM at 96 kHz", 96000, 4, 1);
+        set_alt(0);
+        set_rate(44100);
+        set_alt(1);
+        return 1300;
+    case 88:
+        check_pwm("PWM at 44.1 kHz", 44100, 8, 1);
+        printf("PWM slot: %u stream starts\n", (unsigned)pulse_starts);
+        set8(VC_OUTPUT_TYPE, 0, OUTPUT_TYPE_SPDIF);
+        return 1000;
+    case 89:        // DSPi judges a pin as the PWM's until the switch is made
+        set8(VC_OUTPUT_PIN, 0, pwm_old_pin[0]);
+        return 1000;
+    case 90: {
+        pwm_out_status_t out;
+        shim_pwm_status(&out, false);
+        check(!out.running && !pin_function(12) && !pin_function(13), "the slot is S/PDIF again: %x, %u %u", (unsigned)out.running,
+              (unsigned)pin_function(12), (unsigned)pin_function(13));
+        check_slot1("S/PDIF after PWM", 44100);
+        set_alt(0);
+        set8(VC_CLOCK_I2S_BCK_PIN, 0, 18);      // as it was, for the second start
+        set8(VC_OUTPUT_TYPE, 2, OUTPUT_TYPE_I2S);
+        return 600;
+    }
+    case 91:
+        set(VC_STORE_SAVE_NOW, 0, &zero, 0);
+        return 500;
+    case 92:
+        check(no_card || card_store_sync(), "the wiring is back on the card");
+        break;
     default:
         return 1000;
     }
@@ -924,6 +1058,7 @@ void __wrap_uart_poll(void) {
         printf("main loop running\n");
     }
     muted_passes += preset_loading;
+    pulses_poll();
     uint32_t now = board_micros() / 1000u;
     static bool observing;
     if ((int32_t)(now + 150u - wait_until_ms) >= 0) {

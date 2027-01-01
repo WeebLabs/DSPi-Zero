@@ -21,7 +21,10 @@
 #include "hardware/irq.h"
 #include "hardware/pio.h"
 #include "hardware/pwm.h"
+#include "../z4/pwm_audio_mod.h"
+#include "../z4/pwm_audio_pi.h"
 #include "../z4/pwm_pi.h"
+#include "../z4/z4.h"
 #include "hardware/structs/bus_ctrl.h"
 #include "hardware/structs/nvic.h"
 #include "hardware/sync.h"
@@ -482,6 +485,7 @@ static inline uint gpio_idx(uint gpio) {
 }
 
 #define FSEL_ALT0 4u
+#define FSEL_ALT5 2u
 
 static inline uint32_t gpio_fsel(uint gpio) {
     return GPIO_REG(4u * (gpio / 10u)) >> (3u * (gpio % 10u)) & 7u;
@@ -492,6 +496,11 @@ static void gpio_set_fsel(uint gpio, uint32_t fsel) {
     uint32_t save = save_and_disable_interrupts();
     GPIO_REG(reg) = (GPIO_REG(reg) & ~(7u << shift)) | fsel << shift;
     restore_interrupts(save);
+}
+
+// The function that puts a pin on the PWM block.
+static uint32_t pwm_block_fsel(uint gpio) {
+    return gpio == 12u || gpio == 13u ? FSEL_ALT0 : gpio == 18u || gpio == 19u ? FSEL_ALT5 : 0xFFu;
 }
 
 // True when DSPi may drive this pin: a header GPIO it holds as SIO that no block has taken.
@@ -537,8 +546,8 @@ void gpio_set_function(uint gpio, gpio_function_t fn) {
     bool was = gpio < NUM_BANK0_GPIOS && gpio_general(gpio);
     bool was_i2c = gpio_fn[gpio_idx(gpio)] == GPIO_FUNC_I2C;
     bool was_pwm = gpio_fn[gpio_idx(gpio)] == GPIO_FUNC_PWM;
-    if (was_pwm && pwm_pi_release(gpio)) {
-        gpio_set_fsel(gpio, 0);
+    if (was_pwm && (pwm_pi_release(gpio) || gpio_fsel(gpio) == pwm_block_fsel(gpio))) {
+        gpio_set_fsel(gpio, 0);     // a dimmed pin, or a PWM output slot's
     }
     gpio_fn[gpio_idx(gpio)] = (uint8_t)fn;
     // BSC1 on GPIO 2 and 3, and the boot log's UART, which gives GPIO 14 and 15 up when DSPi takes them.
@@ -872,6 +881,7 @@ static uint32_t oc_frames, oc_last_us, oc_frac, oc_freq = 48000;
 static bool oc_smi;
 
 static void spdif_set_status_rate(uint32_t freq);
+static void pwm_out_rate(uint32_t freq);
 
 uint32_t shim_output_clock(void) {
     if (oc_smi) {
@@ -894,6 +904,7 @@ static void shim_output_clock_set_rate(uint32_t freq) {
     shim_output_clock();    // frames so far count at the old rate
     oc_freq = freq;
     spdif_set_status_rate(freq);
+    pwm_out_rate(freq);
     if (oc_smi) {
         smi_out_set_rate(freq);
     }
@@ -902,11 +913,11 @@ static void shim_output_clock_set_rate(uint32_t freq) {
 // Accounting as in pico_audio_spdif_multi and pico_audio_i2s_multi, field for field, so DSPi's
 // admission, recovery and fill logic runs as on the RP2350. Only the reader differs: an enabled ring
 // consumes what the output clock counts from the moment it was enabled. last_read_time_us holds the
-// output clock at the last read.
+// output clock at the last read. READ_AHEAD_ is how far past that clock a composer reads.
 
 // I2S ring frames are as the RP2350 library's, left-justified 32-bit L and R words. S/PDIF ring frames
 // are two words that the composer encodes. consumed_words counts two words a frame for both, as there.
-#define SHIM_RING_FUNCS(P, T, RING_FRAMES_, ERASE_AHEAD_)                                                 \
+#define SHIM_RING_FUNCS(P, T, RING_FRAMES_, ERASE_AHEAD_, READ_AHEAD_)                                    \
     static void P##_shim_stamp_silence(T *inst, uint32_t e, uint32_t n) {                                 \
         P##_stamp_run((uint32_t *)inst->ring, e, NULL, NULL, n);                                          \
     }                                                                                                     \
@@ -1028,7 +1039,7 @@ static void shim_output_clock_set_rate(uint32_t freq) {
             e = target;                                                                                   \
         }                                                                                                 \
         inst->erased_frames = e;                                                                          \
-        inst->recovery_prewrite_fill_frames = fill;                                                       \
+        inst->recovery_prewrite_fill_frames = fill > (READ_AHEAD_) ? fill - (READ_AHEAD_) : 0u;           \
         inst->snap_produced_frames = w;                                                                   \
         inst->snap_consumed_frames = consumed;                                                            \
     }                                                                                                     \
@@ -1103,8 +1114,8 @@ static void audio_i2s_stamp_run(uint32_t *ring, uint32_t w, const int32_t *l, co
     }
 }
 
-SHIM_RING_FUNCS(audio_spdif, audio_spdif_instance_t, PICO_AUDIO_SPDIF_RING_FRAMES, PICO_AUDIO_SPDIF_ERASE_AHEAD)
-SHIM_RING_FUNCS(audio_i2s, audio_i2s_instance_t, PICO_AUDIO_I2S_RING_FRAMES, PICO_AUDIO_I2S_ERASE_AHEAD)
+SHIM_RING_FUNCS(audio_spdif, audio_spdif_instance_t, PICO_AUDIO_SPDIF_RING_FRAMES, PICO_AUDIO_SPDIF_ERASE_AHEAD, 0u)
+SHIM_RING_FUNCS(audio_i2s, audio_i2s_instance_t, PICO_AUDIO_I2S_RING_FRAMES, PICO_AUDIO_I2S_ERASE_AHEAD, 0u)
 
 // ---------------------------------------------------------------------------------------------------
 // S/PDIF instances
@@ -1379,95 +1390,364 @@ bool audio_i2s_extclk_framing_slipped(void) {
 void audio_i2s_extclk_stop(void) {}
 
 // ---------------------------------------------------------------------------------------------------
-// PWM output slots, which the Pi does not have. No rate has a K and TOP split and no pins make a pair, so
-// DSPi refuses the type (pwm_slot_check.c) and no instance is ever set up.
+// PWM output slot: pico_audio_pwm_multi's interface on the Pi's PWM block (z4/pwm_audio_pi.c). The block has
+// two channels, so there is one slot, on GPIO 12 or 18 with 13 or 19. DSPi refuses a second by itself, as
+// every pair is the same slice here. There is no pump: the SMI's composer fills the pulse ring for the
+// same frames as its own, so this slot keeps time with the others. One modulator, better than DSPi's Medium
+// and close to its High, serves all three quality levels.
+
+#define PWM_SLICE (NUM_PWM_SLICES - 1u)         // one that no pin of hardware/pwm.h has
+#define PWM_IDLE (PWM_AUDIO_STEPS / 2u)
+#define PWM_PLAYED_FRAMES 80u                   // more than the composer's lead
+#define PWM_RING_MASK (PICO_AUDIO_PWM_RING_FRAMES - 1u)
+
+static audio_pwm_instance_t *pwm_inst;
+static pwm_audio_mod_t pwm_mod;
+static uint32_t pwm_pulses[PWM_AUDIO_RING_FRAMES * PWM_AUDIO_K_MAX * 2u] __attribute__((section(".nocache"), aligned(64)));
+static uint32_t pwm_cycles;
+
+static uint32_t pwm_frame_pulses(uint32_t freq) {
+    return freq > 50000u ? 4u : 8u;
+}
 
 int audio_pwm_pin_pair_slice(uint pin_l, uint pin_r) {
-    (void)pin_l, (void)pin_r;
-    return -1;
+    uint32_t pair = pin_l < 32u && pin_r < 32u ? 1u << pin_l | 1u << pin_r : 0;
+    bool ok = (pair & ~0xC3000u) == 0 && (pair & 0x41000u) && (pair & 0x82000u);
+    return ok ? (int)PWM_SLICE : -1;
 }
+
 bool audio_pwm_rate_params(uint32_t sample_freq, uint32_t *k, uint32_t *top) {
-    (void)sample_freq, (void)k, (void)top;
-    return false;
+    if (sample_freq != 44100u && sample_freq != 48000u && sample_freq != 96000u) {
+        return false;
+    }
+    *k = pwm_frame_pulses(sample_freq);
+    *top = PWM_AUDIO_STEPS;
+    return true;
 }
-bool audio_pwm_setup(audio_pwm_instance_t *inst, uint32_t sample_freq, const audio_pwm_config_t *config) {
-    (void)inst, (void)sample_freq, (void)config;
-    return false;
+
+// Plain S24 samples, as pico_audio_pwm_multi keeps them. A block that starts behind the composer is late.
+static void audio_pwm_stamp_run(uint32_t *ring, uint32_t w, const int32_t *l, const int32_t *r, uint32_t n) {
+    audio_pwm_instance_t *inst = pwm_inst;
+    if (l && inst && inst->enabled && inst->mode == AUDIO_PWM_MODE_RUN &&
+        (int32_t)(w - inst->consumed.frames - PWM_AUDIO_AFTER) < 0) {
+        inst->late_writes++;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t *f = &ring[((w + i) & PWM_RING_MASK) * 2u];
+        f[0] = l ? (uint32_t)l[i] : 0u;
+        f[1] = l ? (uint32_t)r[i] : 0u;
+    }
 }
-void audio_pwm_teardown(audio_pwm_instance_t *inst) {
-    (void)inst;
-}
-bool audio_pwm_apply_frequency(audio_pwm_instance_t *inst, uint32_t sample_freq) {
-    (void)inst, (void)sample_freq;
-    return false;
-}
-bool audio_pwm_attach_pins(audio_pwm_instance_t *inst, uint pin_l, uint pin_r) {
-    (void)inst, (void)pin_l, (void)pin_r;
-    return false;
-}
-void audio_pwm_quiesce(audio_pwm_instance_t *inst) {
-    (void)inst;
-}
-bool audio_pwm_set_level(audio_pwm_instance_t *inst, pwm_level_t level) {
-    (void)inst, (void)level;
-    return false;
-}
-void audio_pwm_ring_write_s32(audio_pwm_instance_t *inst, const int32_t *l, const int32_t *r, uint32_t frames) {
-    (void)inst, (void)l, (void)r, (void)frames;
-}
-void audio_pwm_ring_write_silence(audio_pwm_instance_t *inst, uint32_t frames) {
-    (void)inst, (void)frames;
-}
-uint32_t audio_pwm_ring_consumed_frames(audio_pwm_instance_t *inst) {
-    (void)inst;
-    return 0;
-}
-uint32_t audio_pwm_ring_consumed_words(audio_pwm_instance_t *inst) {
-    (void)inst;
-    return 0;
-}
+
+#define consumed_frames consumed.frames
+#define consumed_words consumed.words
+#define consumed_word_rem consumed.rem
+SHIM_RING_FUNCS(audio_pwm, audio_pwm_instance_t, PICO_AUDIO_PWM_RING_FRAMES, PICO_AUDIO_PWM_ERASE_AHEAD, PWM_AUDIO_AFTER)
+#undef consumed_frames
+#undef consumed_words
+#undef consumed_word_rem
+
 uint32_t audio_pwm_ring_reader_frames(audio_pwm_instance_t *inst) {
-    (void)inst;
-    return 0;
+    return audio_pwm_ring_consumed_frames(inst) + inst->reader_lead_frames;
 }
-uint32_t audio_pwm_ring_fill_frames(audio_pwm_instance_t *inst) {
-    (void)inst;
-    return 0;
+
+// The duty the slot rests at, which ramps move: PWM_IDLE while it plays.
+static uint32_t pwm_duty(const audio_pwm_instance_t *inst) {
+    return (uint32_t)inst->ramp_acc >> 16;
 }
-void audio_pwm_ring_reset(audio_pwm_instance_t *inst) {
-    (void)inst;
+
+static void pwm_ramp(audio_pwm_instance_t *inst, uint8_t mode, uint32_t target) {
+    uint32_t frames = inst->freq / (1000u / AUDIO_PWM_RAMP_MS);
+    uint32_t save = save_and_disable_interrupts();
+    inst->ramp_step = ((int32_t)(target << 16) - inst->ramp_acc) / (int32_t)frames;
+    inst->ramp_left = frames + (target ? 0u : PWM_PLAYED_FRAMES);   // a stop is complete once it has played
+    inst->stop_done = false;
+    inst->mode = mode;
+    restore_interrupts(save);
 }
-void audio_pwm_ring_skip(audio_pwm_instance_t *inst, uint32_t frames) {
-    (void)inst, (void)frames;
+
+// One frame of a ramp: the duty, and at its end the mode that follows.
+static uint32_t pwm_ramp_frame(audio_pwm_instance_t *inst) {
+    bool up = inst->mode == AUDIO_PWM_MODE_RAMP_UP;
+    int32_t target = up ? (int32_t)(PWM_IDLE << 16) : 0, next = inst->ramp_acc + inst->ramp_step;
+    inst->ramp_acc = (up ? next > target : next < target) ? target : next;
+    if (--inst->ramp_left == 0) {
+        inst->ramp_acc = target;
+        inst->mode = up ? AUDIO_PWM_MODE_RUN : AUDIO_PWM_MODE_STOPPED;
+        inst->stop_done = !up;
+    }
+    return pwm_duty(inst);
 }
-void audio_pwm_ring_silence_pump(audio_pwm_instance_t *inst, uint32_t max_frames) {
-    (void)inst, (void)max_frames;
+
+// The pulses of n frames from SMI frame `frame` on, from the DMA interrupt.
+void shim_pwm_compose(uint32_t frame, uint32_t n) {
+    audio_pwm_instance_t *inst = pwm_inst;
+    if (!inst || !inst->freq) {
+        return;
+    }
+    uint32_t c0, c1, k = inst->cfg.k, rf = frame + inst->consumed.frames - inst->last_read_time_us;
+    __asm__ volatile("mrc p15, 0, %0, c9, c13, 0" : "=r"(c0));      // PMCCNTR
+    while (n) {
+        uint32_t at = frame % PWM_AUDIO_RING_FRAMES, run = MIN(MIN(n, PWM_AUDIO_BLOCK), PWM_AUDIO_RING_FRAMES - at);
+        uint32_t *out = &pwm_pulses[at * k * 2u];
+        bool ramps = inst->enabled && (inst->mode == AUDIO_PWM_MODE_RAMP_UP || inst->mode == AUDIO_PWM_MODE_RAMP_DOWN);
+        if (ramps || !inst->enabled || inst->mode != AUDIO_PWM_MODE_RUN) {
+            run = ramps ? 1u : run;
+            uint32_t duty = ramps ? pwm_ramp_frame(inst) : pwm_duty(inst);
+            for (uint32_t i = 0; i < run * k * 2u; i++) {
+                out[i] = duty;
+            }
+        } else {
+            float x[2][PWM_AUDIO_BLOCK + PWM_AUDIO_BEFORE + PWM_AUDIO_AFTER + 1u] __attribute__((aligned(16)));
+            const float32x4_t top = vdupq_n_f32(PWM_AUDIO_DEPTH * 0.5f), bottom = vnegq_f32(top);
+            for (uint32_t i = 0; i < run + PWM_AUDIO_BEFORE + PWM_AUDIO_AFTER; i += 4u) {
+                int32_t pair[8];
+                const int32_t *from = pair;
+                uint32_t f = (rf - PWM_AUDIO_BEFORE + i) & PWM_RING_MASK;
+                if (f <= PICO_AUDIO_PWM_RING_FRAMES - 4u) {
+                    from = &inst->ring[f * 2u];
+                } else {
+                    for (uint32_t j = 0; j < 4u; j++) {
+                        memcpy(&pair[j * 2u], &inst->ring[((f + j) & PWM_RING_MASK) * 2u], 8);
+                    }
+                }
+                int32x4x2_t v = vld2q_s32(from);
+                for (uint32_t c = 0; c < 2u; c++) {
+                    float32x4_t y = vmulq_n_f32(vcvtq_f32_s32(c ? v.val[1] : v.val[0]), PWM_AUDIO_DEPTH * 0.5f / 8388608.0f);
+                    vst1q_f32(&x[c][i], vmaxq_f32(vminq_f32(y, top), bottom));
+                }
+            }
+            pwm_audio_mod_run(&pwm_mod, (const float *const[2]){x[0], x[1]}, run, k, inst->swap, out);
+        }
+        frame += run;
+        rf += run;
+        n -= run;
+    }
+    __asm__ volatile("mrc p15, 0, %0, c9, c13, 0" : "=r"(c1));
+    pwm_cycles += c1 - c0;
 }
+
+static bool pwm_configure(audio_pwm_instance_t *inst, uint32_t freq) {
+    uint32_t k, top;
+    if (!audio_pwm_rate_params(freq, &k, &top)) {
+        return false;
+    }
+    inst->cfg.k = k;
+    inst->cfg.top = top;
+    inst->freq = freq;
+    inst->reader_lead_frames = PWM_AUDIO_AFTER;
+    return true;
+}
+
+// The outputs' one rate is changing: the pulse ring's layout may too, so the stream stops until DSPi restarts it.
+static void pwm_out_rate(uint32_t freq) {
+    audio_pwm_instance_t *inst = pwm_inst;
+    if (!inst || freq == inst->freq) {
+        return;
+    }
+    pwm_audio_hold(pwm_duty(inst));
+    if (pwm_configure(inst, freq)) {
+        pwm_audio_pulses(inst->cfg.k);
+    } else {
+        inst->freq = 0;
+    }
+}
+
+static void pwm_claim_pins(audio_pwm_instance_t *inst, uint pin_l, uint pin_r) {
+    inst->pin_l = (uint8_t)pin_l;
+    inst->pin_r = (uint8_t)pin_r;
+    inst->swap = pin_l & 1u;
+    smi_pins_update();      // the SMI lets go of them
+    for (uint32_t i = 0; i < 2u; i++) {
+        uint pin = i ? pin_r : pin_l;
+        gpio_set_function(pin, GPIO_FUNC_NULL);
+        gpio_fn[pin] = GPIO_FUNC_PWM;
+        gpio_set_fsel(pin, pwm_block_fsel(pin));
+    }
+}
+
+static void pwm_free_pins(const audio_pwm_instance_t *inst) {
+    for (uint32_t i = 0; i < 2u; i++) {
+        uint pin = i ? inst->pin_r : inst->pin_l;
+        if (gpio_fn[pin] == GPIO_FUNC_PWM && gpio_fsel(pin) == pwm_block_fsel(pin)) {
+            gpio_set_function(pin, GPIO_FUNC_NULL);
+        }
+    }
+}
+
+bool audio_pwm_setup(audio_pwm_instance_t *inst, uint32_t sample_freq, const audio_pwm_config_t *config) {
+    if (pwm_inst || !config->ring_base || config->level > PWM_LEVEL_HIGH ||
+        audio_pwm_pin_pair_slice(config->pin_l, config->pin_r) < 0 || !pwm_configure(inst, sample_freq)) {
+        return false;
+    }
+    shim_output_clock_set_rate(sample_freq);
+    inst->dma_channel = inst->instance_index = config->dma_channel;
+    inst->slice = PWM_SLICE;
+    inst->level = config->level;
+    inst->ring = (int32_t *)config->ring_base;
+    inst->enabled = false;
+    inst->underrun_frames = inst->drop_frames = inst->late_writes = 0;
+    inst->mode = AUDIO_PWM_MODE_STOPPED;
+    inst->ramp_acc = 0;
+    inst->ramp_left = 0;
+    inst->stop_done = true;
+    audio_pwm_ring_reset(inst);
+    dma_channel_claim(inst->dma_channel);
+    uint32_t moved = pwm_pi_lend_block(true);
+    for (uint pin = 0; pin < NUM_BANK0_GPIOS; pin++) {
+        if (moved >> pin & 1u) {
+            gpio_set_fsel(pin, 1u);         // a dimmed pin that had the block, now on the timer
+        }
+    }
+    pwm_audio_open(inst->cfg.k);
+    pwm_inst = inst;
+    pwm_claim_pins(inst, config->pin_l, config->pin_r);
+    return true;
+}
+
+// Ramps the pins low from the main loop. Only for a slot that DSPi has not ramped down already.
+void audio_pwm_quiesce(audio_pwm_instance_t *inst) {
+    audio_pwm_set_enabled(inst, false);
+    if (inst != pwm_inst) {
+        return;
+    }
+    for (uint32_t duty = pwm_duty(inst); duty; duty--) {
+        pwm_audio_hold(duty - 1u);
+        board_delay_us(AUDIO_PWM_RAMP_MS * 1000u / PWM_IDLE);
+    }
+    pwm_audio_hold(0);
+    inst->mode = AUDIO_PWM_MODE_STOPPED;
+    inst->ramp_acc = 0;
+    inst->ramp_left = 0;
+    inst->stop_done = true;
+}
+
+void audio_pwm_teardown(audio_pwm_instance_t *inst) {
+    if (inst == pwm_inst && inst) {
+        audio_pwm_quiesce(inst);
+        pwm_free_pins(inst);
+        pwm_inst = NULL;
+        smi_pins_update();
+        pwm_audio_close();
+        pwm_pi_lend_block(false);
+        dma_channel_unclaim(inst->dma_channel);
+    }
+    inst->enabled = false;
+    inst->ring = NULL;
+}
+
+bool audio_pwm_apply_frequency(audio_pwm_instance_t *inst, uint32_t sample_freq) {
+    uint32_t k, top;
+    if (!audio_pwm_rate_params(sample_freq, &k, &top)) {
+        inst->freq = 0;
+        if (inst == pwm_inst) {
+            pwm_audio_hold(pwm_duty(inst));
+        }
+        return false;
+    }
+    shim_output_clock_set_rate(sample_freq);
+    return true;
+}
+
+bool audio_pwm_attach_pins(audio_pwm_instance_t *inst, uint pin_l, uint pin_r) {
+    if (audio_pwm_pin_pair_slice(pin_l, pin_r) < 0) {
+        return false;
+    }
+    audio_pwm_quiesce(inst);
+    pwm_free_pins(inst);
+    pwm_claim_pins(inst, pin_l, pin_r);
+    return true;
+}
+
+bool audio_pwm_set_level(audio_pwm_instance_t *inst, pwm_level_t level) {
+    if (!inst->freq || level > PWM_LEVEL_HIGH) {
+        return false;
+    }
+    inst->level = (uint8_t)level;
+    return true;
+}
+
+// The stream starts here, resting, and the slot itself in audio_pwm_enable_sync_start(). A stream that is
+// already in step with the SMI plays on, so a restart moves nothing on the pins.
 uint32_t audio_pwm_enable_sync_prepare(audio_pwm_instance_t *instances[], uint count) {
-    (void)instances, (void)count;
-    return 0;
+    audio_pwm_instance_t *inst = count ? instances[0] : NULL;
+    if (!inst || inst != pwm_inst || !inst->freq) {
+        return 0;
+    }
+    audio_pwm_set_enabled(inst, false);
+    pwm_audio_mod_reset(&pwm_mod);
+    if (!pwm_audio_in_step()) {
+        uint32_t duty = pwm_duty(inst);
+        for (uint32_t i = 0; i < PWM_AUDIO_RING_FRAMES * inst->cfg.k * 2u; i++) {
+            pwm_pulses[i] = duty;
+        }
+        pwm_audio_start(pwm_pulses, duty);
+    }
+    if (inst->mode != AUDIO_PWM_MODE_RUN) {
+        pwm_ramp(inst, AUDIO_PWM_MODE_RAMP_UP, PWM_IDLE);
+    }
+    inst->stop_done = false;
+    return 1u << PWM_SLICE;
 }
+
 void audio_pwm_enable_sync_start(uint32_t slice_mask, io_rw_32 *pio_ctrl, uint32_t pio_bits) {
-    (void)slice_mask;
     if (pio_bits) {
         hw_set_bits(pio_ctrl, pio_bits);
     }
+    if (slice_mask && pwm_inst) {
+        audio_pwm_shim_start(pwm_inst);
+    }
 }
+
 void audio_pwm_enable_sync(audio_pwm_instance_t *instances[], uint count) {
-    (void)instances, (void)count;
+    uint32_t mask = audio_pwm_enable_sync_prepare(instances, count);
+    uint32_t save = save_and_disable_interrupts();
+    audio_pwm_enable_sync_start(mask, NULL, 0);
+    restore_interrupts(save);
 }
+
 void audio_pwm_set_enabled(audio_pwm_instance_t *inst, bool enabled) {
-    (void)inst, (void)enabled;
+    if (enabled == inst->enabled) {
+        return;
+    }
+    if (enabled) {
+        audio_pwm_enable_sync(&inst, 1);
+        return;
+    }
+    uint32_t save = save_and_disable_interrupts();
+    audio_pwm_shim_stop(inst);
+    restore_interrupts(save);
 }
+
 void audio_pwm_request_stop(audio_pwm_instance_t *inst) {
-    (void)inst;
+    if (!inst->enabled) {
+        inst->stop_done = inst->mode == AUDIO_PWM_MODE_STOPPED;
+    } else if (inst->mode == AUDIO_PWM_MODE_RUN || inst->mode == AUDIO_PWM_MODE_RAMP_UP) {
+        pwm_ramp(inst, AUDIO_PWM_MODE_RAMP_DOWN, 0);
+    }
 }
+
 bool audio_pwm_ramp_down_wait(audio_pwm_instance_t *instances[], uint count, uint32_t timeout_ms) {
-    (void)instances, (void)count, (void)timeout_ms;
+    audio_pwm_instance_t *inst = count ? instances[0] : NULL;
+    if (!inst || inst != pwm_inst) {
+        return true;
+    }
+    if (!inst->enabled) {
+        audio_pwm_quiesce(inst);
+        return true;
+    }
+    audio_pwm_request_stop(inst);
+    for (uint32_t t0 = time_us_32(); !inst->stop_done;) {
+        if (time_us_32() - t0 > timeout_ms * 1000u) {
+            return false;
+        }
+    }
     return true;
 }
+
+// Nothing to run on Core 1, and no flash to stop for.
 bool audio_pwm_pump_start(void) {
-    return false;
+    return true;
 }
 void audio_pwm_pump_stop(void) {}
 uint32_t audio_pwm_pump_busy_us(void) {
@@ -1475,22 +1755,29 @@ uint32_t audio_pwm_pump_busy_us(void) {
 }
 void audio_pwm_flash_silence(void) {}
 void audio_pwm_flash_resume(void) {}
-void audio_pwm_reset_dma_starvations(void) {}
+
+void audio_pwm_reset_dma_starvations(void) {
+    if (pwm_inst) {
+        pwm_inst->underrun_frames = pwm_inst->drop_frames = 0;
+    }
+}
 uint32_t audio_pwm_get_dma_starvations(void) {
-    return 0;
+    return pwm_inst ? pwm_inst->underrun_frames : 0;
 }
 uint32_t audio_pwm_get_dma_starvations_instance(uint index) {
-    (void)index;
-    return 0;
+    return pwm_inst && pwm_inst->instance_index == index ? pwm_inst->underrun_frames : 0;
 }
 uint32_t audio_pwm_get_late_writes(void) {
-    return 0;
+    return pwm_inst ? pwm_inst->late_writes : 0;
 }
 uint32_t audio_pwm_get_late_writes_instance(uint index) {
-    (void)index;
-    return 0;
+    return pwm_inst && pwm_inst->instance_index == index ? pwm_inst->late_writes : 0;
 }
-void audio_pwm_reset_late_writes(void) {}
+void audio_pwm_reset_late_writes(void) {
+    if (pwm_inst) {
+        pwm_inst->late_writes = 0;
+    }
+}
 
 // ---------------------------------------------------------------------------------------------------
 // MCK
@@ -1636,6 +1923,9 @@ static void smi_pins_update(void) {
         line[SMI_LINE_ADAT] = (uint8_t)(smi_adat_pin - 8u);
         want |= 1u << smi_adat_pin;
     }
+    if (pwm_inst) {
+        want &= ~(1u << pwm_inst->pin_l | 1u << pwm_inst->pin_r);
+    }
     smi_pinmap_t m;
     bool moved = smi_pinmap_build(&m, line);
     if (moved != smi_map_on || (moved && memcmp(&m, &smi_map, sizeof m) != 0)) {
@@ -1769,13 +2059,40 @@ static uint32_t smi_compose(uint32_t frame, uint16_t *dst, uint32_t ring_idx, ui
     return wrote;
 }
 
+static uint32_t outputs_compose(uint32_t frame, uint16_t *dst, uint32_t ring_idx, uint32_t n) {
+    shim_pwm_compose(frame, n);
+    return smi_compose(frame, dst, ring_idx, n);
+}
+
 // Starts the SMI stream (before DSPi creates its slots), and from then on the output clock is its frame count.
 void shim_smi_start(void) {
     smi_spdif_silence_init(spdif_idle, spdif_channel_status);
-    if (smi_out_start(smi_ring, SMI_RING_FRAMES, oc_freq, 0, smi_compose)) {
+    if (smi_out_start(smi_ring, SMI_RING_FRAMES, oc_freq, 0, outputs_compose)) {
         oc_smi = true;
     }
     smi_pins_update();
+}
+
+// Bench: the PWM slot. With `mark`, one frame that is composed and not yet sent goes low on every output, so
+// that the PWM pins can be timed against the SMI's.
+void shim_pwm_status(pwm_out_status_t *out, bool mark) {
+    const audio_pwm_instance_t *inst = pwm_inst;
+    pwm_audio_status(&out->hw);
+    out->running = inst ? 1u | (uint32_t)inst->enabled << 1 | (uint32_t)pwm_audio_in_step() << 2 | (uint32_t)inst->mode << 8 : 0;
+    out->pins = inst ? inst->pin_l | (uint32_t)inst->pin_r << 8 : 0xFFFFu;
+    out->pulses = inst ? inst->cfg.k : 0;
+    out->underruns = inst ? inst->underrun_frames : 0;
+    out->late = inst ? inst->late_writes : 0;
+    out->cycles = pwm_cycles;
+    if (mark && inst) {
+        uint32_t frame = smi_out_frames() + 30u;
+        memset(&smi_ring[smi_out_ring_index(frame) * SMI_FRAME_WORDS], 0, SMI_FRAME_WORDS * 2u);
+        memset(smi_key[smi_out_ring_index(frame)], 0xFF, sizeof(smi_key[0]));
+        uint32_t *p = &pwm_pulses[frame % PWM_AUDIO_RING_FRAMES * inst->cfg.k * 2u];
+        for (uint32_t i = 0; i < inst->cfg.k * 2u; i++) {
+            p[i] = 0;
+        }
+    }
 }
 
 // Bench: copies n frames that are composed but not yet sent, and returns the first one's frame number.

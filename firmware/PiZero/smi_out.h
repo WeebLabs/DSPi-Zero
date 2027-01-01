@@ -45,11 +45,17 @@ uint32_t smi_out_source(void);
 // GPIO 4 (GPCLK0) or, after smi_out_mck_pin(5), GPIO 5 (GPCLK1); any other pin is refused.
 void smi_out_mck(uint32_t mult);
 bool smi_out_mck_pin(uint32_t gpio);
+// The PWM block's clock for z4/pwm_audio_pi.c, mult (768 or 1536) times the SMI's rate and locked to it like
+// MCK; 0 leaves the clock to others. smi_out_clock_sets() counts the clock changes, each of which can move
+// the SMI against the PWM by a fraction of a microsecond.
+void smi_out_pwm_clock(uint32_t mult);
+uint32_t smi_out_clock_sets(void);
 // Hands a GPIO to the SMI (its SD bit in the stream) or returns it to an input, for pins used part-time.
 void smi_out_pin(uint32_t gpio, bool on);
 uint32_t smi_out_frames(void);      // frames the DMA has read; safe from any context
 uint32_t smi_out_composed(void);    // frames composed so far, the reader position of the slot rings
 uint32_t smi_out_ring_index(uint32_t frame);    // the ring frame holding a frame composed within the last ring
+uint32_t smi_out_position(void);    // words the DMA has read, wrapping
 uint32_t smi_out_words2(void);      // frames the DMA has read, times 2, to 1/128 frame: I2S ring words
 void smi_out_status(smi_out_status_t *out);
 

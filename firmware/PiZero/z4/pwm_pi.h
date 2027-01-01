@@ -12,6 +12,7 @@ typedef struct {
 } pwm_pi_status_t;
 
 uint32_t pwm_pi_claim(uint32_t gpio);   // starts the pin, and returns the GPFSEL value it needs
+uint32_t pwm_pi_lend_block(bool lend);   // the block to an output slot: the pins to make plain outputs, now on the timer
 bool pwm_pi_release(uint32_t gpio);     // false if it was not claimed; the caller makes it an input
 void pwm_pi_wrap(uint32_t wrap);        // the level that is fully on, for every pin
 void pwm_pi_level(uint32_t gpio, uint32_t level);

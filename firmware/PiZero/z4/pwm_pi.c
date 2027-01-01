@@ -2,7 +2,7 @@
 //
 // The Pi's PWM block has two channels: one on GPIO 12 or 18, the other on GPIO 13 or 19. The first pin to ask
 // for a channel gets it, at 20.35 kHz and 2048 steps, and costs the CPU nothing. PLLD clocks it, which
-// nothing retunes.
+// nothing retunes. A PWM output slot (pwm_audio_pi.c) needs the whole block, and has it while it runs.
 //
 // Every other pin is switched by software at 2.34 kHz and DSPi's 4095 steps: the A53's virtual timer raises a
 // fast interrupt (FIQ) at each edge. Nothing in the port masks FIQs, and pwm_fiq_a32.S wakes a little early
@@ -70,6 +70,7 @@ static table_t tables[2];
 static uint16_t levels[PINS];
 static uint32_t pins, full = 4095;
 static bool dirty, running;
+static bool block_lent;
 static uint32_t block_pins;     // those of pins that are on the PWM block
 
 static inline void fiq_off(void) {
@@ -124,7 +125,7 @@ uint32_t pwm_pi_claim(uint32_t gpio) {
     if (gpio >= PINS) {
         return 0;
     }
-    if (block_pin(gpio) && !(block_pins & 0x41000u << (gpio & 1u))) {   // neither pin of its channel
+    if (block_pin(gpio) && !block_lent && !(block_pins & 0x41000u << (gpio & 1u))) {   // neither pin of its channel
         pins |= 1u << gpio;
         block_start(gpio);
         return gpio < 16u ? FSEL_ALT0 : FSEL_ALT5;
@@ -134,6 +135,18 @@ uint32_t pwm_pi_claim(uint32_t gpio) {
     pins |= 1u << gpio;
     dirty = true;
     return FSEL_OUTPUT;
+}
+
+uint32_t pwm_pi_lend_block(bool lend) {
+    uint32_t moved = lend ? block_pins : 0;
+    block_lent = lend;
+    for (uint32_t g = 0; g < PINS; g++) {
+        if (moved >> g & 1u) {
+            block_stop(g);
+            dirty = true;
+        }
+    }
+    return moved;
 }
 
 bool pwm_pi_release(uint32_t gpio) {

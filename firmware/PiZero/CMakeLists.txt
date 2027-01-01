@@ -425,7 +425,7 @@ if(PIZERO_BOARD STREQUAL "zero2")
     configure_file(${CMAKE_CURRENT_LIST_DIR}/fatfs_conf/ffconf.h ${FATFS_BUILD_DIR}/ffconf.h COPYONLY)
     set(FATFS_SRC ${FATFS_BUILD_DIR}/ff.c ${FATFS_BUILD_DIR}/ffunicode.c)
 
-    set(Z4_SRC ${PLATFORM_SRC} irq.c mem_ops.c pcm_out.c pcm_rx.c i2s_rx_decode.c i2s_rx_decode_a32.S z4/i2s_input_pi.c pll_out.c smi_out.c z4/main_z4.c z4/clk_dump.c z4/z4_prof.c z4/platform_pins_pi.c z4/dspi_standins.c z4/pcm_capture_pi.c z4/spdif_rx_pi.c z4/adat_input_pi.c adat_decode.c adat_decode_a32.S z4/adat_output_pi.c z4/soft_vcxo_pi.c z4/cpu_meter.c z4/card_store.c z4/crc32_pi.c z4/i2c_pi.c z4/uart_ctrl_pi.c z4/pwm_pi.c z4/pwm_fiq_a32.S sdcard.c ${FATFS_SRC} spdif_decode.c spdif_decode_a32.S smi_frame_a32.S pico_shim/pico_shim.c uac2/usb_descriptors.c)
+    set(Z4_SRC ${PLATFORM_SRC} irq.c mem_ops.c pcm_out.c pcm_rx.c i2s_rx_decode.c i2s_rx_decode_a32.S z4/i2s_input_pi.c pll_out.c smi_out.c z4/main_z4.c z4/clk_dump.c z4/z4_prof.c z4/platform_pins_pi.c z4/dspi_standins.c z4/pcm_capture_pi.c z4/spdif_rx_pi.c z4/adat_input_pi.c adat_decode.c adat_decode_a32.S z4/adat_output_pi.c z4/soft_vcxo_pi.c z4/cpu_meter.c z4/card_store.c z4/crc32_pi.c z4/i2c_pi.c z4/uart_ctrl_pi.c z4/pwm_pi.c z4/pwm_fiq_a32.S z4/pwm_audio_pi.c z4/pwm_audio_mod.c sdcard.c ${FATFS_SRC} spdif_decode.c spdif_decode_a32.S smi_frame_a32.S pico_shim/pico_shim.c uac2/usb_descriptors.c)
     set_property(SOURCE mem_ops.c APPEND PROPERTY COMPILE_OPTIONS -fno-builtin -fno-tree-loop-distribute-patterns)
     set_property(SOURCE i2s_rx_decode.c APPEND PROPERTY COMPILE_DEFINITIONS I2S_RX_A32)   # the assembly scan and frame builder
     set_property(SOURCE adat_decode.c APPEND PROPERTY COMPILE_DEFINITIONS ADAT_DECODE_A32)   # the assembly group reader
@@ -445,7 +445,7 @@ if(PIZERO_BOARD STREQUAL "zero2")
         add_executable(pizero_z4_qemu ${Z4_SRC} tests/qemu_boot_test.c)
         z4_image(pizero_z4_qemu)
         foreach(f shim_smi_start tusb_rhport_init pcm_capture_start i2s_input_pi_enable uart_poll
-                  tud_audio_n_available tud_audio_n_read sd_write_begin)
+                  tud_audio_n_available tud_audio_n_read sd_write_begin pwm_audio_start)
             target_link_options(pizero_z4_qemu PRIVATE -Wl,--wrap=${f})
         endforeach()
     endif()
