@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include <stdint.h>
 
 // VideoCore property mailbox queries. Each is bounded to 100 ms and returns 0 if the
@@ -20,6 +21,11 @@ int mbox_arm_memory(uint32_t *base, uint32_t *size);
 // Returns the firmware's reply state (bit 0 on, bit 1 device missing), or -1 on failure.
 int mbox_set_power_state(uint32_t device_id, int on);
 int mbox_get_power_state(uint32_t device_id);
+// One query without waiting for it, which can take 0.3 ms: begin, then poll once per pass until it is not
+// MBOX_BUSY. `value` is the answer's second word. Any call above waits for one that is under way.
+typedef enum { MBOX_BUSY, MBOX_DONE, MBOX_FAILED } mbox_progress_t;
+bool mbox_query_begin(uint32_t tag, uint32_t id);   // false if the mailbox cannot take it now
+mbox_progress_t mbox_query_poll(uint32_t *value);
 // After a failed call: {error kind (0 ok, 1 send timeout, 2 reply timeout, 3 firmware error,
 // 4 tag not answered), response code word, tag status word, second value word}.
 void mbox_last_result(uint32_t out[4]);

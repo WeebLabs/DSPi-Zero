@@ -241,7 +241,6 @@ if(PIZERO_BOARD STREQUAL "zero2")
         bulk_params.c
         flash_write.c
         flash_records.c
-        crc32.c
         preset_store.c
         preset_import.c
         settings_import.c
@@ -359,6 +358,8 @@ if(PIZERO_BOARD STREQUAL "zero2")
     target_compile_definitions(dspi_z4 PUBLIC PICO_RP2350=1)
     # DSPi's pin hooks (DSPi's platform_pins.h): the Pi's default pins, and z4/platform_pins_pi.c's rules.
     target_compile_definitions(dspi_z4 PUBLIC DSPI_PLATFORM_PINS=1)
+    # DSPi's flash_write.h: saves go to RAM and then to the SD card in the background, with the audio on.
+    target_compile_definitions(dspi_z4 PUBLIC DSPI_PLATFORM_LIVE_FLASH=1)
     target_include_directories(dspi_z4 PUBLIC ${CMAKE_CURRENT_LIST_DIR}/platform_pins)
     target_link_libraries(dspi_z4 PUBLIC tinyusb_uac2)
     # DSPi builds hosted (so fabsf, fminf and the like are builtins), with -fcommon and gnu C. Its
@@ -368,7 +369,7 @@ if(PIZERO_BOARD STREQUAL "zero2")
     # Per-file optimisation as in firmware/DSPi/CMakeLists.txt.
     foreach(f usb_audio.c audio_pipeline.c crossfeed.c spatial.c leveller.c crossover.c
               spdif_input.c i2s_input.c input_servo.c lg_sound_sync.c dac_hw_mute.c siggen.c upmix.c
-              adat_input.c loopback.c)
+              adat_input.c loopback.c settings_log.c)
         set_property(SOURCE ${DSPI_DIR}/${f} APPEND PROPERTY COMPILE_OPTIONS -O3)
     endforeach()
     # audio_pipeline.c's loops are one VFP chain a sample, and the in-order A53 waits out each chain.
@@ -416,14 +417,23 @@ if(PIZERO_BOARD STREQUAL "zero2")
         tud_descriptor_string_cb=dspi_tud_descriptor_string_cb
     )
 
-    set(Z4_SRC ${PLATFORM_SRC} irq.c mem_ops.c pcm_out.c pcm_rx.c i2s_rx_decode.c i2s_rx_decode_a32.S z4/i2s_input_pi.c pll_out.c smi_out.c z4/main_z4.c z4/clk_dump.c z4/z4_prof.c z4/platform_pins_pi.c z4/dspi_standins.c z4/pcm_capture_pi.c z4/spdif_rx_pi.c z4/adat_input_pi.c adat_decode.c adat_decode_a32.S z4/adat_output_pi.c z4/soft_vcxo_pi.c z4/cpu_meter.c spdif_decode.c spdif_decode_a32.S smi_frame_a32.S pico_shim/pico_shim.c uac2/usb_descriptors.c)
+    # FatFs from TinyUSB, copied next to our ffconf.h: ff.h would otherwise take the one beside it.
+    set(FATFS_BUILD_DIR ${CMAKE_CURRENT_BINARY_DIR}/fatfs)
+    foreach(f ff.c ff.h ffunicode.c diskio.h)
+        configure_file(${TUSB_DIR}/../lib/fatfs/source/${f} ${FATFS_BUILD_DIR}/${f} COPYONLY)
+    endforeach()
+    configure_file(${CMAKE_CURRENT_LIST_DIR}/fatfs_conf/ffconf.h ${FATFS_BUILD_DIR}/ffconf.h COPYONLY)
+    set(FATFS_SRC ${FATFS_BUILD_DIR}/ff.c ${FATFS_BUILD_DIR}/ffunicode.c)
+
+    set(Z4_SRC ${PLATFORM_SRC} irq.c mem_ops.c pcm_out.c pcm_rx.c i2s_rx_decode.c i2s_rx_decode_a32.S z4/i2s_input_pi.c pll_out.c smi_out.c z4/main_z4.c z4/clk_dump.c z4/z4_prof.c z4/platform_pins_pi.c z4/dspi_standins.c z4/pcm_capture_pi.c z4/spdif_rx_pi.c z4/adat_input_pi.c adat_decode.c adat_decode_a32.S z4/adat_output_pi.c z4/soft_vcxo_pi.c z4/cpu_meter.c z4/card_store.c z4/crc32_pi.c sdcard.c ${FATFS_SRC} spdif_decode.c spdif_decode_a32.S smi_frame_a32.S pico_shim/pico_shim.c uac2/usb_descriptors.c)
     set_property(SOURCE mem_ops.c APPEND PROPERTY COMPILE_OPTIONS -fno-builtin -fno-tree-loop-distribute-patterns)
     set_property(SOURCE i2s_rx_decode.c APPEND PROPERTY COMPILE_DEFINITIONS I2S_RX_A32)   # the assembly scan and frame builder
     set_property(SOURCE adat_decode.c APPEND PROPERTY COMPILE_DEFINITIONS ADAT_DECODE_A32)   # the assembly group reader
     function(z4_image target)
-        target_include_directories(${target} BEFORE PRIVATE ${CMAKE_CURRENT_LIST_DIR}/uac2 ${CMAKE_CURRENT_LIST_DIR}/pico_shim)
+        target_include_directories(${target} BEFORE PRIVATE ${CMAKE_CURRENT_LIST_DIR}/uac2 ${CMAKE_CURRENT_LIST_DIR}/pico_shim ${FATFS_BUILD_DIR})
         target_link_libraries(${target} PRIVATE dspi_z4 tinyusb_uac2)
         target_link_options(${target} PRIVATE -Wl,--wrap=dcd_event_handler)    # USB event accounting, main_z4.c
+        target_link_options(${target} PRIVATE -Wl,--wrap=settings_log_service)    # gets a loop pass of its own, main_z4.c
         pizero_image(${target})
     endfunction()
     add_executable(pizero_z4 ${Z4_SRC})
@@ -435,7 +445,7 @@ if(PIZERO_BOARD STREQUAL "zero2")
         add_executable(pizero_z4_qemu ${Z4_SRC} tests/qemu_boot_test.c)
         z4_image(pizero_z4_qemu)
         foreach(f shim_smi_start tusb_rhport_init pcm_capture_start i2s_input_pi_enable uart_poll
-                  tud_audio_n_available tud_audio_n_read)
+                  tud_audio_n_available tud_audio_n_read sd_write_begin)
             target_link_options(pizero_z4_qemu PRIVATE -Wl,--wrap=${f})
         endforeach()
     endif()

@@ -20,6 +20,9 @@
 #include "siggen.h"
 #include "z4/cpu_meter.h"
 #include "z4/spdif_rx_pi.h"
+#include "z4/card_store.h"
+#include "crc32.h"
+#include "save_policy.h"
 #include "usb_audio.h"
 #include "vc_core.h"
 #include "usb_descriptors.h"
@@ -38,6 +41,14 @@ void __wrap_pcm_capture_start(pcm_capture_fn fn) {
     (void)fn;
 }
 void __wrap_i2s_input_pi_enable(void) {}
+
+// The card, which the test can have refuse its writes.
+static bool card_refuses;
+static uint32_t muted_passes;       // passes of the main loop with DSPi's outputs muted
+bool __real_sd_write_begin(uint32_t lba, const void *buf, uint32_t blocks, uint32_t stride);
+bool __wrap_sd_write_begin(uint32_t lba, const void *buf, uint32_t blocks, uint32_t stride) {
+    return !card_refuses && __real_sd_write_begin(lba, buf, blocks, stride);
+}
 
 // ---------------------------------------------------------------------------------------------------
 // The host's audio: 16-bit stereo at the clock's rate, a 1 kHz sine at half scale on the left and a
@@ -212,9 +223,144 @@ static void check_audio(const char *what, uint32_t rate) {
 static uint32_t step, wait_until_ms;
 static const struct { uint8_t a; } zero;
 
+// DSPi's crc32.c, which z4/crc32_pi.c replaces.
+static uint32_t crc32_plain(uint32_t crc, const uint8_t *p, size_t len) {
+    crc = ~crc;
+    while (len--) {
+        crc ^= *p++;
+        for (int k = 0; k < 8; k++) {
+            crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+        }
+    }
+    return ~crc;
+}
+
+static void check_crc32(void) {
+    static uint8_t data[300];
+    uint32_t wrong = 0;
+    for (uint32_t i = 0; i < sizeof(data); i++) {
+        data[i] = (uint8_t)(i * 167u + (i >> 3));
+    }
+    for (uint32_t from = 0; from < 8; from++) {
+        for (uint32_t len = 0; len < 280; len++) {
+            wrong += crc32_update(len * 77u, data + from, len) != crc32_plain(len * 77u, data + from, len);
+        }
+    }
+    check(wrong == 0 && crc32_update(0, "123456789", 9) == 0xCBF43926u, "CRC-32 as DSPi's: %u wrong", (unsigned)wrong);
+}
+
+// What the first start on a fresh card leaves for the second (run_qemu_boot.sh starts the image twice on
+// one card): a preset with its name, a moved pin, an output type and the slots in use, and a master volume.
+#define KEPT_NAME "Kept over a restart"
+
+static uint32_t slot_underruns(void) {
+    return spdif_instance_ptrs[0]->underrun_frames;
+}
+
+static card_store_status_t card(void) {
+    card_store_status_t c;
+    card_store_status(&c);
+    return c;
+}
+
+static bool second_start(void) {
+    const uint8_t *out;
+    uint16_t len;
+    return vc_get(CTRL_SOURCE_USB, VC_STORE_PRESET_NAME, 4, &out, &len) == VC_OK &&
+           !strncmp((const char *)out, KEPT_NAME, len);
+}
+
+// A new kernel.img, as tools/pizero_load.py --install sends it. The image's own start, so the first
+// instruction is right, then a pattern.
+static void send_kernel(uint32_t size, bool spoil) {
+    extern const uint32_t _start[];
+    static uint8_t data[4096];
+    uint32_t crc = 0;
+    for (uint32_t pass = 0; pass < 2; pass++) {
+        for (uint32_t at = 0; at < size; at += sizeof(data)) {
+            uint32_t n = size - at < sizeof(data) ? size - at : sizeof(data);
+            for (uint32_t i = 0; i < n; i++) {
+                data[i] = (uint8_t)((at + i) * 7u + (at >> 12));
+            }
+            if (at == 0) {
+                memcpy(data, _start, 4);
+            }
+            if (pass == 0) {
+                crc = crc32_update(crc, data, n);
+            } else {
+                uint8_t *to = card_install_buffer(at, n);
+                check(to != NULL, "kernel bytes at %u taken", (unsigned)at);
+                if (to) {
+                    memcpy(to, data, n);
+                    card_install_received(n);
+                }
+            }
+        }
+        if (pass == 0) {
+            check(card_install_begin(size, crc ^ (spoil ? 1u : 0u)), "a kernel of %u bytes begun", (unsigned)size);
+        }
+    }
+    check(card_install_commit(), "kernel handed over");
+}
+
+static uint32_t second_run(uint32_t n) {
+    switch (n) {
+    case 0: {
+        card_store_status_t c = card();
+        printf("second start: card state %u, loaded in %u us\n", (unsigned)c.state, (unsigned)c.load_us);
+        check(c.state == CARD_STORE_READY && !c.created, "the settings file was there");
+        check(get(VC_STORE_PRESET_ACTIVE, 0) == 4, "preset 5 is active again");
+        check(get(VC_OUTPUT_PIN, 1) == 17, "slot 2 is still on GPIO 17, is %u", (unsigned)get(VC_OUTPUT_PIN, 1));
+        check(get(VC_OUTPUT_TYPE, 2) == OUTPUT_TYPE_I2S, "slot 3 is still I2S");
+        check(get(VC_CLOCK_I2S_BCK_PIN, 0) == 18, "BCK is still on GPIO 18");
+        check(get(VC_OUTPUT_SLOT_COUNT, 0) == 4, "four slots still in use");
+        uint32_t g = get(VC_ROUTE_OUTPUT_GAIN, 0);
+        float db;
+        memcpy(&db, &g, 4);
+        check(db < -2.9f && db > -3.1f, "the preset's -3 dB is back");
+        setf(VC_ROUTE_MASTER_VOLUME, 0, 0.0f);
+        set_alt(1);
+        return 600;
+    }
+    case 1: {
+        check(out_peak(0) > 10000 && out_peak(0) < 13500, "the preset sounds: peak %u", (unsigned)out_peak(0));
+        set_alt(0);
+        check(card_store_sync(), "nothing left to write");
+        printf("%s: %u checks, %u failed\n", failures ? "FAILED" : "PASS", (unsigned)checks, (unsigned)failures);
+        return 0;
+    }
+    default:
+        return 1000;
+    }
+}
+
 static uint32_t run_step(uint32_t n) {
+    static bool second, no_card;
+    static uint32_t before_mutes, before_saves, before_underruns;
+    if (no_card && n == 26) {
+        n = step = 31;      // the card's own steps
+    }
+    if (n == 0) {
+        second = second_start();
+    }
+    if (second) {
+        return second_run(n);
+    }
     switch (n) {
     case 0:
+        check_crc32();
+        {
+            card_store_status_t c = card();
+            printf("card: state %u, FatFs %u, SD error %u status %08x, %u blocks, %u Hz, start %u us, load %u us\n",
+                   (unsigned)c.state, (unsigned)c.fat_result, (unsigned)c.sd.error, (unsigned)c.sd.status,
+                   (unsigned)c.sd.blocks, (unsigned)c.sd.clock_hz, (unsigned)c.sd.init_us, (unsigned)c.load_us);
+            no_card = c.state == CARD_STORE_NONE;
+            if (no_card) {
+                printf("no usable card: settings are in RAM only\n");
+            } else {
+                check(c.created, "a settings file was made on the card");
+            }
+        }
         check(get(VC_SYS_PLATFORM, 0) != 0xDEADBEEFu, "DSPi answers");
         printf("slots in use %u, types %u %u %u %u, pins %u %u %u %u, outputs on %u\n",
                (unsigned)get(VC_OUTPUT_SLOT_COUNT, 0), (unsigned)get(VC_OUTPUT_TYPE, 0), (unsigned)get(VC_OUTPUT_TYPE, 1),
@@ -390,12 +536,91 @@ static uint32_t run_step(uint32_t n) {
         set(VC_STORE_SAVE_NOW, 0, &zero, 0);
         return 500;
     case 26:
-        printf("%u blocks refused (the emulator's bursts)\n", (unsigned)output_ring_drops);
-        printf("%s: %u checks, %u failed\n", failures ? "FAILED" : "PASS", (unsigned)checks, (unsigned)failures);
-        return 0;
+        check(card().saves > 2 && card().failures == 0, "%u saves on the card, %u blocks", (unsigned)card().saves,
+              (unsigned)card().blocks_written);
+        send_kernel(300001, true);
+        return 300;
+    case 27:
+        check(card().install == CARD_INSTALL_BAD_IMAGE, "a kernel with a wrong CRC is refused: %u", (unsigned)card().install);
+        send_kernel(300001, false);
+        return 300;
+    case 28:
+        check(card().install == CARD_INSTALL_DONE, "the kernel is on the card: %u", (unsigned)card().install);
+        // For the second start.
+        set8(VC_OUTPUT_PIN, 1, 17);
+        set8(VC_CLOCK_I2S_BCK_PIN, 0, 18);
+        set8(VC_OUTPUT_TYPE, 2, OUTPUT_TYPE_I2S);
+        setf(VC_ROUTE_OUTPUT_GAIN, 0, -3.0f);
+        set(VC_STORE_PRESET_NAME, 4, KEPT_NAME, sizeof(KEPT_NAME));
+        return 300;
+    case 29:
+        set(VC_STORE_PRESET_SAVE, 4, &zero, 0);
+        return 500;
+    case 30: {
+        uint8_t last_used[2] = {1, 0};
+        set(VC_STORE_STARTUP, 0, last_used, 2);
+        set(VC_STORE_SAVE_NOW, 0, &zero, 0);
+        return 500;
+    }
+    case 31:
+        if (no_card) {
+            check(get(VC_STORE_DIRECTORY, 0) & 4u, "a preset saved without a card is there until the restart");
+            break;
+        }
+        check(card().state == CARD_STORE_READY && card().failures == 0, "every save reached the card");
+        card_refuses = true;
+        set(VC_STORE_PRESET_SAVE, 6, &zero, 0);
+        return 500;
+    case 32:
+        check(card().state == CARD_STORE_FAILED && card().failures > 0 && card().queued > 0, "the card refused the save");
+        check(get(VC_STORE_SAVE_STATE, 0) & SAVE_F_WRITE_FAILED, "DSPi reports a failed write");
+        card_refuses = false;
+        return 1500;        // it is tried again every second
+    case 33:
+        check(card().state == CARD_STORE_READY && card().queued == 0, "the card has it now");
+        check(!(get(VC_STORE_SAVE_STATE, 0) & SAVE_F_WRITE_FAILED), "and DSPi no longer reports a failure");
+        set(VC_STORE_PRESET_LOAD, 4, &zero, 0);
+        return 500;
+    case 34:
+        setf(VC_ROUTE_MASTER_VOLUME, 0, 0.0f);
+        set_alt(1);
+        return 800;
+    case 35:        // a preset and device settings saved while the audio plays
+        check(out_peak(0) > 10000, "playing before the saves: peak %u", (unsigned)out_peak(0));
+        before_mutes = muted_passes;
+        before_saves = card().saves;
+        before_underruns = slot_underruns();
+        set(VC_STORE_PRESET_SAVE, 4, &zero, 0);
+        return 300;
+    case 36: {
+        uint8_t last_used[2] = {1, 0};
+        set(VC_STORE_PRESET_NAME, 7, "Another", 8);
+        set(VC_STORE_STARTUP, 0, last_used, 2);
+        set(VC_STORE_SAVE_NOW, 0, &zero, 0);
+        return 300;
+    }
+    case 37:
+        check(card().saves >= before_saves + 2 && card().queued == 0, "both saves reached the card: %u",
+              (unsigned)(card().saves - before_saves));
+        check(muted_passes == before_mutes, "no mute around them: %u passes", (unsigned)(muted_passes - before_mutes));
+        check(slot_underruns() == before_underruns, "no underrun: %u frames", (unsigned)(slot_underruns() - before_underruns));
+        check(out_peak(0) > 10000, "still playing: peak %u", (unsigned)out_peak(0));
+        printf("longest step on the card %u us, longest save %u us\n", (unsigned)card().step_max_us,
+               (unsigned)card().save_max_us);
+        set_alt(0);
+        return 300;
+    case 38:
+        set(VC_STORE_SAVE_NOW, 0, &zero, 0);
+        return 500;
+    case 39:
+        check(card_store_sync() && card().state == CARD_STORE_READY, "all on the card");
+        break;
     default:
         return 1000;
     }
+    printf("%u blocks refused (the emulator's bursts)\n", (unsigned)output_ring_drops);
+    printf("%s: %u checks, %u failed\n", failures ? "FAILED" : "PASS", (unsigned)checks, (unsigned)failures);
+    return 1000;
 }
 
 // Once a pass of the main loop, in place of moving the log: the log is written out at once here.
@@ -406,6 +631,7 @@ void __wrap_uart_poll(void) {
         uart_set_buffered(0);
         printf("main loop running\n");
     }
+    muted_passes += preset_loading;
     uint32_t now = board_micros() / 1000u;
     static bool observing;
     if ((int32_t)(now + 150u - wait_until_ms) >= 0) {

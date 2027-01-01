@@ -15,6 +15,7 @@
 #include "hardware/clocks.h"
 #include "hardware/dma.h"
 #include "hardware/flash.h"
+#include "../z4/card_store.h"
 #include "hardware/gpio.h"
 #include "hardware/i2c.h"
 #include "hardware/irq.h"
@@ -125,6 +126,7 @@ bus_ctrl_hw_t pico_shim_bus_ctrl_hw;
 
 void watchdog_reboot(uint32_t pc, uint32_t sp, uint32_t delay_ms) {
     (void)pc, (void)sp;
+    card_store_sync();
     busy_wait_ms(delay_ms);
     board_reboot();
 }
@@ -674,6 +676,7 @@ void multicore_fifo_drain(void) {}
 
 void reset_usb_boot(uint32_t usb_activity_gpio_pin_mask, uint32_t disable_interface_mask) {
     (void)usb_activity_gpio_pin_mask, (void)disable_interface_mask;
+    card_store_sync();
     board_reboot();     // back to the SD card's USB loader
 }
 void rom_reset_usb_boot(uint32_t usb_activity_gpio_pin_mask, uint32_t disable_interface_mask) {
@@ -706,7 +709,8 @@ bool stdio_init_all(void) {
 }
 
 // ---------------------------------------------------------------------------------------------------
-// Flash: a RAM window over the top of a 4 MB part (see pico/platform.h)
+// Flash: a RAM window over the top of a 4 MB part (see pico/platform.h), kept on the SD card by
+// z4/card_store.c in the background. DSPI_PLATFORM_LIVE_FLASH tells DSPi that its writes disturb nothing.
 
 uint8_t pico_shim_flash_window[PICO_SHIM_FLASH_WINDOW_BYTES] __attribute__((aligned(FLASH_SECTOR_SIZE)));
 nvic_hw_t pico_shim_nvic_hw;
@@ -721,13 +725,30 @@ static uint8_t *flash_window_ptr(uint32_t flash_offs, size_t count) {
 
 void pico_shim_flash_init(void) {
     memset(pico_shim_flash_window, 0xff, sizeof(pico_shim_flash_window));
+    card_store_init(pico_shim_flash_window, sizeof(pico_shim_flash_window));
 }
 
+// With the card's queue full, which takes a card that has stopped writing, an erase or program does nothing.
+// DSPi reads back what it wrote and reports the save as failed.
 void flash_range_erase(uint32_t flash_offs, size_t count) {
     if ((flash_offs | count) & (FLASH_SECTOR_SIZE - 1u)) {
         panic("flash erase not sector aligned");
     }
-    memset(flash_window_ptr(flash_offs, count), 0xff, count);
+    uint8_t *dst = flash_window_ptr(flash_offs, count);
+    if (!card_store_room(count)) {
+        return;
+    }
+    for (size_t i = 0; i < count; i += FLASH_PAGE_SIZE) {
+        const uint32_t *w = (const uint32_t *)(const void *)(dst + i);
+        size_t k = 0;
+        while (k < FLASH_PAGE_SIZE / 4u && w[k] == 0xffffffffu) {
+            k++;
+        }
+        if (k < FLASH_PAGE_SIZE / 4u) {     // a blank page needs no write
+            memset(dst + i, 0xff, FLASH_PAGE_SIZE);
+            card_store_changed((uint32_t)(dst + i - pico_shim_flash_window), FLASH_PAGE_SIZE);
+        }
+    }
 }
 
 void flash_range_program(uint32_t flash_offs, const uint8_t *data, size_t count) {
@@ -735,9 +756,13 @@ void flash_range_program(uint32_t flash_offs, const uint8_t *data, size_t count)
         panic("flash program not page aligned");
     }
     uint8_t *dst = flash_window_ptr(flash_offs, count);
+    if (!card_store_room(count)) {
+        return;
+    }
     for (size_t i = 0; i < count; i++) {
         dst[i] &= data[i];      // programming only clears bits
     }
+    card_store_changed((uint32_t)(dst - pico_shim_flash_window), count);
 }
 
 // ---------------------------------------------------------------------------------------------------

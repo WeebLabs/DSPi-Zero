@@ -43,7 +43,8 @@ DSPi for the Raspberry Pi Zero 2 W (bare metal), built from DSPi-Zero $(git -C "
 Plug the Zero's USB port (not PWR) into a computer: it appears as the "Weeb Labs DSPi Zero" USB audio device
 and works with DSPi Console. Outputs, inputs and pins: https://github.com/WeebLabs/DSPi-Zero
 Updates over USB: tools/pizero_load.py in that repository sends a new image, which runs until the power is
-removed. To keep it, copy it onto this card as kernel.img.
+removed. With --install it is also put on this card as kernel.img; the one before it is kept as kernel.old.
+Presets and settings are in dspi-settings.dat, made at the first start. Delete it to start with the defaults.
 The GPU boot files are from https://github.com/raspberrypi/firmware ($TAG), under LICENCE.broadcom.
 EOF
 rm -rf "$MNT/.fseventsd" "$MNT/.Spotlight-V100" "$MNT/.Trashes"

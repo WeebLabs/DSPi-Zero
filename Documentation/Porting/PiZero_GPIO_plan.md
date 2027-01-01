@@ -83,7 +83,7 @@ The map adds about 135 cycles to each frame that is written, more than the instr
 
 ## What it depends on
 
-Presets are kept in RAM until SD storage exists, so an assigned pin lasts only until the next power cycle. Pin assignment works without that, but it is of limited use to a real user until presets are kept.
+Presets and pin assignments are kept on the SD card (section 34 of `PiZero_Z0_bringup.md`), so an assigned pin lasts over a power cycle.
 
 ## Risks
 

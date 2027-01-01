@@ -19,8 +19,17 @@ text = next(h for h in heads if d[heads[names][4] + h[0]:].startswith(b".text\0"
 open(sys.argv[2], "wb").write(d[text[4]:text[4] + text[5]])
 PY
 LOG=${QEMU_LOG:-$B/qemu_boot.log}
+# A fresh card, started from twice: the second start must find what the first one saved.
+F=$B/fatfs
+cc -O1 -DFATFS_TEST_MKFS=1 -I"$F" -o "$B/mkcard" tests/mkcard.c "$F/ff.c" "$F/ffunicode.c"
+"$B/mkcard" "$B/card.img" boot/config_card.txt
+
+start() {
+LOG=$1
+CARD=$2
 : > "$LOG"
 qemu-system-aarch64 -M raspi3b -display none -monitor none -no-reboot $QEMU_ARGS -serial "file:$LOG" \
+    -drive "file=$CARD,if=sd,format=raw" \
     -device loader,file="$B/qemu_boot64.bin",addr=0x0,force-raw=on \
     -device loader,file="$B/pizero_z4_qemu.img",addr=0x8000,force-raw=on &
 Q=$!
@@ -31,5 +40,26 @@ for i in $(seq 1 ${QEMU_SECONDS:-90}); do
     fi
 done
 kill $Q 2> /dev/null || true
+wait $Q 2> /dev/null || true
 cat "$LOG"
 grep -q "^PASS" "$LOG"
+}
+# Beside it, a card with no file system on it: everything works, and settings last until the restart.
+dd if=/dev/zero of="$B/blank.img" bs=1048576 count=64 2> /dev/null
+start "${LOG%.log}_blank.log" "$B/blank.img" > /dev/null &
+BLANK=$!
+(start "$LOG" "$B/card.img")
+(start "${LOG%.log}2.log" "$B/card.img")
+wait $BLANK || { cat "${LOG%.log}_blank.log"; exit 1; }
+grep "no usable card\|^PASS" "${LOG%.log}_blank.log"
+# What is on the card, read with the host's FatFs: the kernel sent, and a settings file of the right size.
+"$B/mkcard" -x "$B/card.img" kernel.img "$B/card_kernel.img"
+"$B/mkcard" -x "$B/card.img" dspi-settings.dat "$B/card_settings.dat"
+[ "$(wc -c < "$B/card_kernel.img")" -eq 300001 ] && [ "$(wc -c < "$B/card_settings.dat")" -eq 262144 ]
+# macOS's own check of the file system the firmware wrote to.
+if [ -x /sbin/fsck_msdos ]; then
+    START=$(python3 -c "import sys; print(int.from_bytes(open(sys.argv[1], 'rb').read(512)[454:458], 'little'))" "$B/card.img")
+    dd if="$B/card.img" of="$B/card_part.img" bs=512 skip="$START" 2> /dev/null
+    /sbin/fsck_msdos -n "$B/card_part.img"
+fi
+echo "PASS: two starts on one card, one on a blank card"

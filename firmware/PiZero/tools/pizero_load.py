@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Send an image to the Pi Zero USB loader and start it, so no SD card swap is needed.
 
-Usage: python3.14 firmware/PiZero/tools/pizero_load.py IMAGE.img [--wait SECONDS] [--no-reboot]
+Usage: python3.14 firmware/PiZero/tools/pizero_load.py IMAGE.img [--install] [--wait SECONDS] [--no-reboot]
+
+An image sent this way runs until the power goes. --install then has the running image (pizero_z4) put
+itself on the SD card as kernel.img, so the board starts with it from then on, and restarts from the card.
+The kernel it replaces stays on the card as kernel.old. Presets and settings are not touched.
 
 If the loader is not on USB, any running platform image (product name containing "Zero" or "PiZero")
 is asked to reboot to it first. Needs pyusb with libusb. Protocol: firmware/PiZero/loader/loader_proto.h.
@@ -14,6 +18,8 @@ import zlib
 
 import usb.core
 import usb.util
+
+import card_store
 
 LOADER_VID, LOADER_PID = 0xCAFE, 0x5A4C
 REQ_LOAD_BEGIN, REQ_STATUS, REQ_GO = 0x01, 0x02, 0x03
@@ -58,11 +64,48 @@ def status(dev):
     return state, size, received, max_size
 
 
+def wait_for_dspi(timeout=40):
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout:
+        time.sleep(0.5)
+        for dev, _ in platform_images():
+            s = card_store.status(dev)
+            if s:
+                time.sleep(1.0)
+                return dev, s
+    return None, None
+
+
+def install(data):
+    """The image now runs, so it is known to start. Put it on the card and start it from there."""
+    dev, s = wait_for_dspi()
+    if dev is None:
+        print("FAIL: the image did not come up with SD card support; the card is unchanged")
+        return 1
+    print("card: " + card_store.describe(s))
+    good, why = card_store.install(dev, data)
+    if not good:
+        print(f"FAIL: not installed: {why}; the card still has its old kernel.img")
+        return 1
+    print("installed as kernel.img (the old one is kernel.old); restarting from the card")
+    card_store.restart(dev)
+    t0 = time.monotonic()
+    time.sleep(2.0)
+    dev, s = wait_for_dspi()
+    if dev is None:
+        print("FAIL: the board did not come back from the card. Put the card in the Mac and rename kernel.old to "
+              "kernel.img")
+        return 1
+    print(f"running from the card after {time.monotonic() - t0:.1f} s. card: " + card_store.describe(s))
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("image")
     ap.add_argument("--wait", type=float, default=30.0, help="seconds to wait for the loader")
     ap.add_argument("--no-reboot", action="store_true", help="do not ask a running image to reboot")
+    ap.add_argument("--install", action="store_true", help="also put the image on the SD card")
     args = ap.parse_args()
 
     data = open(args.image, "rb").read()
@@ -118,7 +161,7 @@ def main():
     usb.util.release_interface(dev, 0)
     usb.util.dispose_resources(dev)
     print(f"sent {args.image}: {len(data)} bytes, CRC-32 {crc:08x}, in {elapsed:.2f} s; started at 0x8000")
-    return 0
+    return install(data) if args.install else 0
 
 
 if __name__ == "__main__":

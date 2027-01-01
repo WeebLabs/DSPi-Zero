@@ -29,8 +29,68 @@ static volatile uint32_t mbox_buf[16] __attribute__((aligned(16)));
 // 3 firmware error code, 4 tag not answered.
 static uint32_t last_error;
 
+// mbox_query_begin()'s. A cache line of its own: other data is written while the VideoCore answers.
+static volatile uint32_t later_buf[16] __attribute__((aligned(64)));
+static bool later_busy, later_answered;
+static uint32_t later_from_us;
+
+static uint32_t later_msg(void) {
+    return ((uint32_t)later_buf | BUS_ALIAS_L2) | MBOX_CH_PROP;
+}
+
+static bool later_waiting(void) {
+    return later_busy && !later_answered && board_micros() - later_from_us < MBOX_TIMEOUT_US;
+}
+
+static void later_listen(void) {
+    if (later_waiting() && !(VCMAILBOX->STATUS0 & MBOX_EMPTY) && VCMAILBOX->READ == later_msg()) {
+        later_answered = true;
+    }
+}
+
+bool mbox_query_begin(uint32_t tag, uint32_t id) {
+    if (later_busy || (VCMAILBOX->STATUS1 & MBOX_FULL)) {
+        return false;
+    }
+    const uint32_t request[8] = {8u * 4u, 0, tag, 8, 0, id, 0, 0};
+    for (uint32_t i = 0; i < 8; i++) {
+        later_buf[i] = request[i];
+    }
+    COMPLETE_MEMORY_READS;
+    data_clean(later_buf, sizeof(later_buf));
+    later_busy = true;
+    later_answered = false;
+    later_from_us = board_micros();
+    VCMAILBOX->WRITE = later_msg();
+    return true;
+}
+
+mbox_progress_t mbox_query_poll(uint32_t *value) {
+    if (!later_busy) {
+        return MBOX_FAILED;
+    }
+    later_listen();
+    if (later_waiting()) {
+        return MBOX_BUSY;
+    }
+    later_busy = false;
+    if (!later_answered) {
+        return MBOX_FAILED;
+    }
+    COMPLETE_MEMORY_READS;
+    data_invalidate(later_buf, sizeof(later_buf));
+    if (later_buf[1] != VCMAILBOX_CODE_REQUEST_SUCCESSFUL || !(later_buf[4] & 0x80000000u)) {
+        return MBOX_FAILED;
+    }
+    *value = later_buf[6];
+    return MBOX_DONE;
+}
+
 static bool mbox_call(uint32_t timeout_us) {
     uint32_t msg = ((uint32_t)mbox_buf | BUS_ALIAS_L2) | MBOX_CH_PROP;
+    while (later_waiting()) {
+        later_listen();     // its answer must not be taken for a stray one below
+    }
     uint32_t start = board_micros();
 
     while (VCMAILBOX->STATUS1 & MBOX_FULL) {

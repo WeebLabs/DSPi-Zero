@@ -455,7 +455,7 @@ The 40 underruns outside the windows come at stream edges, as the FIFO drains af
 
 - **Vendor requests.** `z4/main_z4.c` answers its own bench requests, then passes every other vendor request at every stage to DSPi's handler (renamed `dspi_vendor_control_xfer_cb`). The bench requests are `0x4F` stats and `0x40` reboot to loader, and only when sent to the device recipient. DSPi Console and DSPi's test harness address interface 2, so for them those codes stall as on an RP2350.
 - **Main-loop handlers.** `z4/z4_mainloop.c` ports DSPi's `main.c` handlers for the pending flags that vendor commands set, calling DSPi's own functions, gated the same way. That covers bulk params, EQ recompute, rate change, presets, factory reset, output config, dynamics coefficients and background jobs. Hardware-only work is stubbed in `z4/dspi_standins.c`. S/PDIF, ADAT and I2S inputs never lock. Control-surface and UART/I2C bindings are configurable but never act. The ADAT output never starts.
-- **Presets.** Presets live in a 128 KB RAM window that stands in for the top of a 4 MB flash part, with NOR erase and program rules. They are lost at reboot until SD storage exists.
+- **Presets.** Presets live in a 128 KB RAM window that stands in for the top of a 4 MB flash part, with NOR erase and program rules. They were lost at reboot until section 34.
 - **Notifications.** The vendor app driver drains them to EP `0x83`, using the same claim, peek, transfer and commit sequence as DSPi's `usb_notify_drain`, with a 1-byte keep-alive after 100 ms.
 
 **MMU and D-cache** (`caches_v7.c`, `mmu.h`).
@@ -1357,7 +1357,7 @@ The submodule moves from `release/v1.1.6` to the `v1.1.7` tag. Sections 1 to 32 
 - **PWM output slots** do not exist on the Pi. DSPi refuses the type because the shim offers no rate for it.
 - **The LED** blinks as DSPi's does, every 500 ms, and no longer faster while streaming.
 - **CPU meter.** An idle pass is longer than it was, so a pass under 6 us (was 3 us) counts as polling.
-- **Presets** still live in RAM and are lost at power-off.
+- **Presets** still live in RAM and are lost at power-off (since solved, section 34).
 - **AC-3 and DTS** decoding is compiled in, as DSPi builds it, and has not been tried. Bluetooth, AirPlay and VBAN are not in the image, since they need the Pico W's radio.
 
 Defaults that differ from before: the master volume starts at -20 dB, I2S input has to be enabled (`INPUT.I2S_RX_ENABLE`) before it can be selected, and ADAT input has no pin until one is set (GPIO 20). A DSPi Console that speaks the paged protocol is needed.
@@ -1409,4 +1409,65 @@ DSPi's own S/PDIF input cannot be held on the board's own output. It locks withi
 
 Before the first stream, slot 1's ring fill counts down without end. That is DSPi's: with no block written since a reset, it leaves the position to the first one.
 
-**Not tested.** ADAT input from a real source, an external S/PDIF source changing rate or at another rate than 48 kHz, AC-3 and DTS, listening, and DSPi Console.
+**Not tested.** ADAT input from a real source, an external S/PDIF source changing rate or at another rate than 48 kHz, and listening.
+
+**DSPi Console** is working well enough with v1.1.7, by the user's own use of it. **AC-3 and DTS** decoding has not been tested yet. It is DSPi's own code, compiled unchanged, and there is no reason to expect a fault. It is to be tested in the near future.
+
+## 34. Settings on the SD card, and starting from it
+
+DSPi stores its settings log and presets in the top 256 KB of a Pico 2's flash. The port holds that window in RAM (`pico_shim.c`) and now keeps a byte-for-byte copy of it in `dspi-settings.dat` on the card's boot partition, so DSPi's own storage code, and what it saves and when, is unchanged.
+
+- **Driver.** `sdcard.c` drives the EMMC controller, polled, 4 bits at 25 MHz. Every write is confirmed with the card's status before it counts, and a failed transfer is tried three times.
+- **Start.** `card_store_init()` reads the file into the window before DSPi starts, or makes it, blank, when there is none. A file that cannot be read whole is left alone. Without a usable card everything works, and settings last until the restart.
+- **Saves.** At first DSPi muted and restarted its outputs around each save, as on the RP2350, and the card was written before the save ended. Section 35 replaces that.
+- **FatFs** is the R0.15 that comes with TinyUSB, built with `fatfs_conf/ffconf.h`.
+
+**A new kernel over USB.** `pizero_load.py IMAGE --install` first runs the image from RAM, so it is known to start, then sends it again with bench request `0x53`. The board checks its CRC and first instruction and that `config.txt` starts `kernel.img` at `0x8000`, writes `kernel.new`, reads it back, and only then renames the old kernel to `kernel.old` and the new one to `kernel.img`. Between those two renames the card has no `kernel.img`, so a power cut at that moment needs `kernel.old` renamed in a computer.
+
+**Emulator.** `tests/run_qemu_boot.sh` now starts the image twice on one card image, and once on a card without a file system. The second start finds the preset, its name and gain, a moved output pin, the I2S slot and BCK pin that the first one saved. A kernel with a wrong CRC is refused, and macOS's `fsck_msdos` finds the file system consistent. Request `0x53` itself, over USB, is not covered there.
+
+**On the board** (image CRC-32 63a32682, a 32 GB card).
+
+| Run | Result |
+|---|---|
+| `pizero_load.py --install` | pass: installed, and running from the card 8.7 s after the restart request |
+| First start, which makes the settings file | 659 ms for card, file system and file |
+| Later starts | 35 ms |
+| `persist_check.py` | pass: preset, name, gain, slot 2's pin, slot 3's I2S type and the BCK pin came back after a restart, and the defaults after they were put back |
+| `persist_check.py --power`, the power pulled by hand and plugged in again | pass, the same settings came back |
+| Saves | longest 1.2 ms on the card, no failure, no retry |
+
+The other restarts are full resets through the watchdog, in which the VideoCore boots from the card again. Power lost during a save has not been tested on the board.
+
+## 35. Saves without a mute
+
+On the RP2350 a flash write stops the CPU for up to 45 ms, so DSPi fades its outputs out before a save, restarts them after it, and stops an S/PDIF or I2S input meanwhile. Nothing of that is needed on the Pi.
+
+- **The hook in DSPi.** `DSPI_PLATFORM_LIVE_FLASH` (`flash_write.h`) leaves the bracket out around a preset save and a settings save. It is the only change to DSPi, in `flash_write.c`, `flash_write.h` and two call sites of `main.c`, plus a paragraph in its architecture document. Loading a preset, moving a pin, changing an output type, the DAC mute config, the latency and an erase still mute, because they change what is playing. The port builds on DSPi's branch `zero-port/v1.1.7` (c3eb645), which is v1.1.7 plus the hook. `release/v1.1.8` has the same hook as 5614314, so a move to 1.1.8 needs no extra branch. On both, the RP2040 and RP2350 images, each with and without the radio, are identical byte for byte with and without it, and any RP build that defines the switch stops with an error.
+- **Background writing.** What DSPi erases and programs takes effect in RAM at once, and the changed 512-byte blocks are copied to a queue. Each pass of the main loop takes one short step of writing the oldest blocks, up to 64 neighbours in one write: the command, 512 bytes of data, the wait for the card, or the card's status. The card gets the blocks in the order DSPi changed them, which DSPi's store relies on after a power cut.
+- **Restarts** wait until the queue is empty, whether DSPi, the bench tools or the USB loader asked for them.
+- **Failures.** DSPi calls a save done before the card has it. If the card refuses a block three times, the port sets DSPi's "write failed" flag, tries the block again every second and takes the flag back once it is written. With the queue full, which takes a card that no longer writes, DSPi's own check of its write fails.
+- **Power cut.** Power lost in the moments between a save and its last block on the card loses that save, and the one before it is used. `card_store.py` reports the longest such time as the longest save.
+
+**Emulator.** `run_qemu_boot.sh` saves a preset and device settings while a tone plays: no pass of the main loop was muted, and there was no underrun. It also has the card refuse writes and checks that DSPi reports that, and no longer does after the card takes the block. All 470 checks pass over the three starts. The emulator needs the Mac to itself: with two other builds running, audio blocks were refused and five earlier checks failed.
+
+**What a save takes from the main loop.** DSPi packs, checksums and checks a save in one pass, and the audio waits for that pass. At the 0.67 ms output latency a pass must stay well under that: one of 448 us ran the outputs dry for 31 frames at 96 kHz.
+
+- **Checksums.** `z4/crc32_pi.c` replaces DSPi's bitwise CRC-32 with the Cortex-A53's CRC instructions (a table on the ARMv6). With the bitwise one, re-checking the settings log took about 5 ms and ran the outputs dry at 48 and 96 kHz.
+- **The settings log's clean-up.** DSPi does one step of it inside each save, and the step that moves the log to its other half took 168 us. The port links its own `settings_log_service()` in front of DSPi's, so the step runs two passes after the save instead.
+- **Sensor readings.** Clock, core voltage and temperature came from four VideoCore requests in one pass, once a second, which held the loop for 1.1 ms with or without a save. `mbox_query_begin()` now asks one question on one pass and `mbox_query_poll()` takes the answer on a later one. They still stop while the I2S input runs, whose capture they disturb.
+
+**On the board,** installed on the card:
+
+| Check | Saves | Longest pass | Longest pass without saves | Dry frames, late frames, mutes |
+| --- | --- | --- | --- | --- |
+| USB input, 48 kHz, 4 ms latency | 60 | 131 us | not measured | 0 |
+| USB input, 96 kHz, 4 ms latency | 60 | 137 us | not measured | 0 |
+| I2S input, clock master, 48 kHz, 0.67 ms | 127 | 162 us | 59 us | 0 |
+| I2S input, clock master, 96 kHz, 0.67 ms | 126 | 210 us | 97 us | 0 |
+| I2S input, external master, 44.1 kHz, 0.67 ms | 126 | 198 us | 101 us | 0 |
+
+- The first two rows are `silent_save_check.py`, the others `low_latency_save_check.py`, which needs no wiring. The clock-master runs carry silence, the external-master run a sine.
+- The card itself held a pass for 84 us at most. It sometimes takes over a second to finish a write (2.5 s was the longest seen). The audio is not affected, but a power cut in that time loses the save.
+- `persist_check.py`, `uac2_stream_check.py`, `smi_check.py` and `pin_assign_check.py` pass on the same image.
+- Not tested: power lost during a save, and a listening test.

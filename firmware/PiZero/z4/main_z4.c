@@ -46,6 +46,9 @@
 #include "adat_input.h"
 #include "usb_audio.h"
 
+#include "card_store.h"
+#include "flash_write.h"
+#include "transient_region.h"
 #include "z4.h"
 #include "z4_globals.h"
 #include "pmu.h"
@@ -205,6 +208,8 @@ static uint32_t fb_override;    // feedback_send(): bench-fixed feedback value, 
 static uint32_t fb_value;
 
 static volatile bool reboot_requested;
+static uint32_t mute_count;                 // times DSPi has muted its outputs
+static volatile bool restart_from_card;     // that reboot skips the USB loader
 
 static uint32_t dspi_blocks, dspi_frames, dspi_us_last, dspi_us_max;
 static uint64_t dspi_us_total;
@@ -597,21 +602,56 @@ bool dspi_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_req
 static volatile uint32_t sensor_arm_hz, sensor_core_mv;
 static volatile int32_t sensor_temp_cc;
 
+// One question to the VideoCore at a time, asked on one pass and answered on a later one: waiting for all
+// of them held the main loop for 1.1 ms, longer than the lowest output latency.
 static void sensors_refresh(void) {
-    static uint32_t last_us;
-    static bool primed;
-    uint32_t now = board_micros();
-    if ((primed && now - last_us < 1000000u) || i2s_input_pi_running()) {
+    enum { MEASURED, SET, VOLTAGE, TEMPERATURE, QUESTIONS };
+    static const uint32_t ask[QUESTIONS][2] = {
+        {VCMAILBOX_TAG_GET_CLOCK_RATE_MEASURED, VCMAILBOX_CLOCK_ARM},
+        {VCMAILBOX_TAG_GET_CLOCK_RATE, VCMAILBOX_CLOCK_ARM},    // some firmware measures 0
+        {VCMAILBOX_TAG_GET_VOLTAGE, 1},
+        {VCMAILBOX_TAG_GET_TEMPERATURE, 0},
+    };
+    static uint32_t last_us, next = QUESTIONS;
+    static bool primed, asked;
+    uint32_t now = board_micros(), v = 0;
+    if (next == QUESTIONS) {
+        if ((primed && now - last_us < 1000000u) || i2s_input_pi_running()) {
+            return;
+        }
+        primed = true;
+        last_us = now;
+        next = pll_out_counter_claimed() ? VOLTAGE : MEASURED;  // the firmware may measure with the same counter
+    }
+    if (!asked) {
+        asked = mbox_query_begin(ask[next][0], ask[next][1]);
         return;
     }
-    primed = true;
-    last_us = now;
-    if (!pll_out_counter_claimed()) {   // the firmware may measure with the same counter
-        uint32_t hz = mbox_clock_rate_measured(VCMAILBOX_CLOCK_ARM);
-        sensor_arm_hz = hz ? hz : mbox_clock_rate(VCMAILBOX_CLOCK_ARM);     // some firmware measures 0
+    mbox_progress_t p = mbox_query_poll(&v);
+    if (p == MBOX_BUSY) {
+        return;
     }
-    sensor_core_mv = (mbox_voltage_uv(1) + 500u) / 1000u;
-    sensor_temp_cc = (int32_t)(mbox_temperature_mc() + 5u) / 10;
+    asked = false;
+    if (p == MBOX_FAILED) {
+        v = 0;
+    }
+    switch (next++) {
+    case MEASURED:
+        if (v) {
+            sensor_arm_hz = v;
+            next = VOLTAGE;
+        }
+        break;
+    case SET:
+        sensor_arm_hz = v;
+        break;
+    case VOLTAGE:
+        sensor_core_mv = (v + 500u) / 1000u;
+        break;
+    default:
+        sensor_temp_cc = (int32_t)(v + 5u) / 10;
+        break;
+    }
 }
 
 static volatile uint32_t spdif_monitor_request = 0xFFFFFFFFu;    // bench 0x44, run from the main loop
@@ -807,6 +847,45 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
             adat_input_pi_bench(&ab);
         }
         return true;
+    }
+    // 0x53: the SD card (card_store.h). IN returns its status. OUT wValue 1 begins a new kernel.img (u32 size,
+    // u32 CRC-32), 2 takes its next bytes at wIndex x 4096, 3 puts it on the card, 4 restarts from the card.
+    if (bench && req->bRequest == 0x53) {
+        static card_store_status_t cs;
+        static uint32_t begin[2];
+        if (in) {
+            if (stage != CONTROL_STAGE_SETUP) {
+                return true;
+            }
+            card_store_status(&cs);
+            cs.mutes = mute_count;
+            return tud_control_xfer(rhport, req, &cs, req->wLength < sizeof(cs) ? req->wLength : sizeof(cs));
+        }
+        if (req->wValue == 1 && req->wLength == sizeof(begin)) {
+            return stage == CONTROL_STAGE_SETUP ? tud_control_xfer(rhport, req, begin, sizeof(begin))
+                   : stage == CONTROL_STAGE_DATA ? card_install_begin(begin[0], begin[1]) : true;
+        }
+        if (req->wValue == 2 && req->wLength) {
+            if (stage == CONTROL_STAGE_SETUP) {
+                uint8_t *to = card_install_buffer(req->wIndex * 4096u, req->wLength);
+                return to && tud_control_xfer(rhport, req, to, req->wLength);
+            }
+            if (stage == CONTROL_STAGE_DATA) {
+                card_install_received(req->wLength);
+            }
+            return true;
+        }
+        if ((req->wValue == 3 || req->wValue == 4) && req->wLength == 0) {
+            if (stage == CONTROL_STAGE_SETUP) {
+                return (req->wValue == 4 || card_install_commit()) && tud_control_status(rhport, req);
+            }
+            if (stage == CONTROL_STAGE_ACK && req->wValue == 4) {
+                restart_from_card = true;
+                reboot_requested = true;
+            }
+            return true;
+        }
+        return false;
     }
     // 0x46: PLLA (PiZero_PLLA_plan.md phase 1). OUT wValue 1 retunes to row wIndex, 2 drives the unused
     // PCM clock from source wIndex >> 12 with integer divider wIndex & 0xFFF, 3 starts the frequency
@@ -1377,6 +1456,35 @@ void z4_loop_begin(void) {
     irq_global_enable();
 }
 
+// DSPi cleans its settings log up inside a save, one step for each save. The longest step, a move to the
+// log's other half, doubles the save's time, which the lowest output latency does not have. Here the step
+// gets a pass of its own after the save. DSPi holds it back while it might still return to the settings of
+// before a crash, which takes a watchdog reset and so cannot happen here (pico_shim's watchdog.h).
+static bool log_step_due;
+
+bool __real_settings_log_service(uint8_t *page);
+bool __wrap_settings_log_service(uint8_t *page) {
+    (void)page;
+    log_step_due = true;
+    return false;
+}
+
+static void settings_log_step(void) {
+    static bool waited;
+    if (!log_step_due) {
+        return;
+    }
+    if (!waited) {
+        waited = true;      // a pass in between, for the audio
+        return;
+    }
+    if (transient_region_flash_acquire()) {
+        log_step_due = waited = false;
+        __real_settings_log_service(flash_stage_bytes);
+        transient_region_flash_release();
+    }
+}
+
 // The head of every pass of DSPi's main loop: the Pi's clocks, captures and bench requests. The rest of the
 // pass, up to the next call, is the meter's services region.
 void z4_loop_pass(void) {
@@ -1388,11 +1496,14 @@ void z4_loop_pass(void) {
     in_pass = true;
     uart_poll();
     if (reboot_requested) {
+        card_store_sync();
         board_delay_us(20000);
         irq_global_disable();
         tud_disconnect();
         board_delay_us(50000);
-        arm_loader_handoff();
+        if (!restart_from_card) {
+            arm_loader_handoff();
+        }
         board_reboot();
     }
     sensors_refresh();
@@ -1418,6 +1529,20 @@ void z4_loop_pass(void) {
         smi_source_request = 0xFFFFFFFFu;
     }
     shim_smi_pins_poll();
+    settings_log_step();
+    card_store_poll();
+    // A save is done for DSPi before the card has it, so a refusal is reported here, and taken back once
+    // the card has accepted the block.
+    static bool refused, muted;
+    if (card_store_state() == CARD_STORE_FAILED) {
+        refused = true;
+        save_policy_failed(PRESET_ERR_FLASH_WRITE);
+    } else if (refused) {
+        refused = false;
+        save_policy_failed(PRESET_OK);
+    }
+    mute_count += preset_loading && !muted;
+    muted = preset_loading;
     cpu_meter_enter();
 }
 
