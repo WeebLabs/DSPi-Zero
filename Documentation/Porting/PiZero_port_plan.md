@@ -10,6 +10,8 @@ The first goal is deliberately small. The Pi should boot our own firmware, appea
 
 This fork lives at `~/DSPi-Zero` and is kept local. It was cloned from `~/DSPi` at `9ffce34` (`release/v1.1.6`). The `rp-upstream` remote points at `~/DSPi`, so portable DSP changes can be pulled across. Work happens on `zero-port-bringup`. The RP repo is never edited for this port.
 
+*Update (2027-01-01): the port follows DSPi v1.1.7 on branch `dspi-v1.1.7`. See section 33 of the bring-up notes.*
+
 ## 2. Why the Zero 2 W, and why test on a first-generation Zero
 
 | | RP2350 (today) | Pi Zero (bench unit) | Pi Zero 2 W (target) |

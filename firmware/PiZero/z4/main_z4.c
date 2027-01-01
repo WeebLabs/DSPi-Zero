@@ -1,7 +1,7 @@
 // Z4: DSPi on the UAC2 High Speed front end. Every millisecond the rate's worth of frames is taken from
 // TinyUSB's FIFO and run through DSPi's process_input_block(); the output rings are drained by the system
-// timer (pico_shim.c). Vendor requests go to DSPi's vendor_commands.c, notifications go out on EP 0x83,
-// and z4_mainloop.c carries DSPi's main-loop work. Bench counters are read with vendor request 0x4F.
+// timer (pico_shim.c). Vendor requests go to DSPi's vendor/vc_usb.c, notifications go out on EP 0x83, and
+// the main loop is DSPi's own (dspi_main.c). Bench counters are read with vendor request 0x4F.
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -26,6 +26,7 @@
 
 #include "pico/audio_i2s_multi.h"
 #include "pico/audio_spdif.h"
+#include "hardware/flash.h"
 #include "hardware/sync.h"
 #include "pico/time.h"
 
@@ -34,7 +35,10 @@
 #include "audio_pipeline.h"
 #include "notify.h"
 #include "output_latency.h"
-#include "pdm_generator.h"
+#include "core1_worker.h"
+#include "bulk_params.h"
+#include "save_policy.h"
+#include "vc_core.h"
 #include "siggen.h"
 #include "spdif_input.h"
 #include "dac_hw_mute.h"
@@ -159,7 +163,7 @@ typedef struct {
     uint32_t block_us_max;
     uint32_t block_us_avg_x100;     // mean duration, hundredths of a microsecond
     uint32_t clip_flags;            // global_status.clip_flags
-    uint16_t peaks[Z4_PEAK_SLOTS];  // global_status.peaks: inputs 0-7, outputs 1-8, PDM; 32767 = full scale
+    uint16_t peaks[Z4_PEAK_SLOTS];  // global_status.peaks: inputs 0-7, then outputs; 32767 = full scale
     int32_t slot0_fill;             // output_ring_fill_signed(0), frames
     uint32_t ring_target;           // output_ring_target_frames
     uint32_t ring_drops;            // output_ring_drops: blocks refused by group admission
@@ -305,7 +309,14 @@ static bool feature_set(audio_control_request_t const *req, uint8_t const *buf) 
     }
     if (req->bControlSelector == AUDIO_FU_CTRL_VOLUME && req->wLength == sizeof(audio_control_cur_2_t)) {
         volume_master = ((audio_control_cur_2_t const *)buf)->bCur;
-        audio_set_volume(volume_master);
+        notify_set_source(PARAM_SRC_UAC1);      // DSPi's tag for the host's volume slider
+        if (audio_set_volume(volume_master)) {
+            float db = (float)volume_master / 256.0f;
+            db = db < -(float)CENTER_VOLUME_INDEX ? -(float)CENTER_VOLUME_INDEX : db > 0.0f ? 0.0f : db;
+            notify_param_write(offsetof(WireBulkParams, user_volume.user_volume_db), sizeof(db), &db);
+            save_policy_applied(REC_USER_VOLUME);
+        }
+        notify_set_source(PARAM_SRC_UNKNOWN);
         return true;
     }
     return false;
@@ -502,7 +513,7 @@ usbd_class_driver_t const *usbd_app_driver_get_cb(uint8_t *driver_count) {
 }
 
 #define REQ_Z_GET_STATS 0x4F
-#define BOARD_ID_PI_ZERO_2W 1   // GET_PLATFORM byte 7, matched by DSPi Console's Constants.swift
+#define BOARD_ID_PI_ZERO_2W 1   // SYS.PLATFORM byte 7, matched by DSPi Console's Constants.swift
 #define U2_STATS_MAGIC  0x5532u     // "U2"
 
 typedef struct {
@@ -596,7 +607,8 @@ static void sensors_refresh(void) {
     primed = true;
     last_us = now;
     if (!pll_out_counter_claimed()) {   // the firmware may measure with the same counter
-        sensor_arm_hz = mbox_clock_rate_measured(VCMAILBOX_CLOCK_ARM);
+        uint32_t hz = mbox_clock_rate_measured(VCMAILBOX_CLOCK_ARM);
+        sensor_arm_hz = hz ? hz : mbox_clock_rate(VCMAILBOX_CLOCK_ARM);     // some firmware measures 0
     }
     sensor_core_mv = (mbox_voltage_uv(1) + 500u) / 1000u;
     sensor_temp_cc = (int32_t)(mbox_temperature_mc() + 5u) / 10;
@@ -621,11 +633,44 @@ static void arm_loader_handoff(void) {
     __asm__ volatile("dsb" ::: "memory");
 }
 
+// Two of DSPi's SYS replies, with the Pi's own facts put in. Returns 0 to leave the request to DSPi.
+static uint16_t sys_reply(tusb_control_request_t const *req, const void **data) {
+    static uint8_t buf[16];
+    bool platform = req->bRequest == (VC_SYS_PLATFORM & 0xFF);
+    const uint8_t *out;
+    uint16_t len;
+    if (req->wValue != 0 || vc_get(CTRL_SOURCE_USB, platform ? VC_SYS_PLATFORM : VC_SYS_SYSTEM_STATUS, 0, &out,
+                                   &len) != VC_OK || len > sizeof(buf)) {
+        return 0;
+    }
+    memcpy(buf, out, len);
+    *data = buf;
+    if (platform) {
+        // For 8 or more bytes, a board byte that DSPi Console shows in Device Information follows DSPi's 7.
+        // Byte 0 stays RP2350, the code base, which every feature gate uses, so a Console that asks for 7
+        // bytes sees an RP2350.
+        if (req->wLength >= 8 && len == 7) {
+            buf[len++] = BOARD_ID_PI_ZERO_2W;
+        }
+    } else {
+        // Clock, core voltage and temperature come from the VideoCore, not DSPi's RP2350 clock tree,
+        // regulator table and ADC formula. Values are cached by sensors_refresh().
+        uint32_t hz = sensor_arm_hz;
+        uint16_t mv = (uint16_t)sensor_core_mv;
+        int16_t cdeg = (int16_t)sensor_temp_cc;
+        memcpy(buf, &hz, 4);
+        memcpy(buf + 8, &mv, 2);
+        memcpy(buf + 10, &cdeg, 2);
+    }
+    return len;
+}
+
 bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request_t const *req) {
     static u2_reply_t reply;
     bool in = req->bmRequestType_bit.direction == TUSB_DIR_IN;
     // Bench requests are answered only when sent to the device. DSPi Console and its test harness
     // address the vendor interface, so for them these codes stay unknown and stall, as on an RP2350.
+    // Their wIndex is an argument, so its high byte is not a DSPi page.
     bool bench = req->bmRequestType_bit.recipient == TUSB_REQ_RCPT_DEVICE;
     if (bench && req->bRequest == APP_REQ_REBOOT_TO_LOADER && !in) {
         if (stage == CONTROL_STAGE_SETUP) {
@@ -895,37 +940,17 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
         uint16_t len = req->wLength < sizeof(reply) ? req->wLength : (uint16_t)sizeof(reply);
         return tud_control_xfer(rhport, req, &reply, len);
     }
-    // GET_PLATFORM for 8 or more bytes: DSPi's 7-byte reply plus a board byte that DSPi Console shows
-    // in Device Information. Byte 0 stays RP2350, the code base, which every feature gate uses, so a
-    // Console that asks for 7 bytes (or predates the board byte) sees an RP2350 as before.
-    if (!bench && req->bRequest == REQ_GET_PLATFORM && in && req->wLength >= 8) {
-        static uint8_t platform_reply[8];
-        if (stage == CONTROL_STAGE_SETUP) {
-            platform_reply[0] = PLATFORM_RP2350;
-            platform_reply[1] = (uint8_t)(FW_VERSION_PACKED >> 8);
-            platform_reply[2] = (uint8_t)(FW_VERSION_PACKED & 0xFF);
-            platform_reply[3] = NUM_OUTPUT_CHANNELS;
-            platform_reply[4] = FW_VERSION_MINOR;
-            platform_reply[5] = FW_VERSION_PATCH;
-            platform_reply[6] = FW_VERSION_BETA;
-            platform_reply[7] = BOARD_ID_PI_ZERO_2W;
-            vendor_requests++;
-            return tud_control_xfer(rhport, req, platform_reply, sizeof(platform_reply));
+    if (!bench && in && vc_page_of(req->bmRequestType, req->wIndex) == VC_PAGE_SYS &&
+        (req->bRequest == (VC_SYS_PLATFORM & 0xFF) || req->bRequest == (VC_SYS_SYSTEM_STATUS & 0xFF))) {
+        if (stage != CONTROL_STAGE_SETUP) {
+            return true;
         }
-        return true;
-    }
-    // GET_STATUS 13, 14 and 16 (clock, core voltage, temperature) come from the VideoCore, not DSPi's
-    // RP2350 clock tree, regulator table and ADC formula. Values are cached by sensors_refresh().
-    if (!bench && req->bRequest == REQ_GET_STATUS && in &&
-        (req->wValue == 13 || req->wValue == 14 || req->wValue == 16)) {
-        static uint32_t sensor_reply;
-        if (stage == CONTROL_STAGE_SETUP) {
-            sensor_reply = req->wValue == 13 ? sensor_arm_hz : req->wValue == 14 ? sensor_core_mv : (uint32_t)sensor_temp_cc;
+        const void *data;
+        uint16_t len = sys_reply(req, &data);
+        if (len) {
             vendor_requests++;
-            uint16_t len = req->wLength < 4 ? req->wLength : 4;
-            return tud_control_xfer(rhport, req, &sensor_reply, len);
+            return tud_control_xfer(rhport, req, (void *)(uintptr_t)data, req->wLength < len ? req->wLength : len);
         }
-        return true;
     }
     // Everything else is DSPi's, every stage.
     bool ok = dspi_vendor_control_xfer_cb(rhport, stage, req);
@@ -1078,6 +1103,11 @@ static void feedback_send(void) {
 // Everything the host has delivered goes into the pipeline as soon as it lands, so the TinyUSB FIFO stays
 // near empty and the slot rings are the only buffer, which the feedback holds at DSPi's target. While
 // another input is selected the host's stream is drained and dropped, as DSPi ignores it.
+//
+// A starting stream restarts the pipeline, which only DSPi's own delivery points may do (deliver_top). The
+// settle loops and the drains inside DSPi's handlers just take what has arrived.
+static bool deliver_top;
+
 static void consume_task(void) {
     static bool running;
     static bool busy;
@@ -1103,6 +1133,9 @@ static void consume_task(void) {
     uint32_t bytes_per_frame = 2u * (alt == 1 ? 2u : 3u);
     uint32_t now = board_micros();
     if (!running) {
+        if (usb_source && !deliver_top) {
+            return;
+        }
         // Collect DSPi's fill target (scaled if the rate is about to change) before starting, so the
         // first drain puts the slot rings at target and the feedback only has to hold them there.
         uint32_t target = output_ring_target_frames;
@@ -1117,7 +1150,7 @@ static void consume_task(void) {
         stream_start();
         busy = false;
         last_data_us = board_micros();
-    } else if (usb_source && audio_state.freq != current_rate) {
+    } else if (usb_source && deliver_top && audio_state.freq != current_rate) {
         busy = true;
         stream_start();     // the host changed rate without closing the stream
         busy = false;
@@ -1153,7 +1186,7 @@ static void consume_task(void) {
 }
 
 // ---------------------------------------------------------------------------------------------------
-// Hooks for DSPi and z4_mainloop.c
+// Hooks for DSPi and dspi_main.c
 
 void __real_dcd_event_handler(dcd_event_t const *event, bool in_isr);
 static uint32_t ep0_done_us;
@@ -1240,9 +1273,7 @@ void tud_event_hook_cb(uint8_t rhport, uint32_t eventid, bool in_isr) {
     uh.queued[uh_kind(eventid)]++;
 }
 
-// main.c's pipeline_service_producer(): in the main loop (lock_gated) an external-clock I2S input delivers
-// only while LOCKED, since before that it runs at a foreign rate; the settle loops take whatever comes.
-static void service_producer(bool lock_gated) {
+static void service_usb(void) {
     static uint32_t last;
     uint32_t now = board_micros();
     uint32_t gap = now - last;
@@ -1254,36 +1285,58 @@ static void service_producer(bool lock_gated) {
     uh.gaps_over_4ms += last && gap > 4000u;
     uh.tud_calls++;
     last = now;
-    cpu_meter_enter();
     tud_task();
-    z4_sync_core1_mode();   // before any block: a request just handled may have asked for Core 1
-    consume_task();
-    input_delivery_mark();
-    if (input_source_is_spdif(active_input_source)) {
-        spdif_input_poll();
-    } else if (active_input_source == INPUT_SOURCE_I2S) {
-        // The follower's lock as well: blocks delivered before it would run preset_loading out, and
-        // the prefill handshake that starts the outputs and releases the DAC mute waits on both.
-        if (!lock_gated || i2s_clock_mode != I2S_CLOCK_MODE_SLAVE ||
-            (i2s_slave_get_state() == I2S_SLAVE_LOCKED && i2s_input_pi_follower_locked())) {
-            i2s_input_poll();
-        }
-    } else if (active_input_source == INPUT_SOURCE_ADAT) {
-        adat_input_poll();
-    }
-    siggen_pump();
-    output_rings_idle_pump();
+}
+
+void z4_tud_task(void) {
+    service_usb();
+}
+
+// Around main.c's pipeline_service_producer(), which the main loop calls with top_level set and the loops
+// that wait for a fade call without it.
+void z4_delivery_begin(bool top_level) {
+    cpu_meter_enter();
+    service_usb();
+    deliver_top = top_level;
+}
+
+void z4_delivery_end(void) {
+    deliver_top = false;
     notify_drain(0);
     cpu_meter_leave(CPU_METER_PRODUCER);
     cpu_meter_publish();    // after any block, whose own load figure DSPi has just written
 }
 
-void z4_service_producer(void) {
-    service_producer(false);
+// usb_audio.c's receive ring and notification driver, for which its UAC1 versions are renamed there.
+void usb_audio_drain_ring(void) {
+    consume_task();
 }
 
-bool z4_stream_running(void) {
-    return consumer_running;
+// main.c flushes on every pass while another input is selected, where the host's stream is dropped. With
+// USB selected nothing waits here but audio that has just arrived.
+void usb_audio_flush_ring(void) {
+    if (active_input_source != INPUT_SOURCE_USB) {
+        consume_task();
+    }
+}
+
+void usb_notify_tick(void) {
+    notify_drain(0);
+}
+
+uint32_t usb_audio_get_selected_rate(void) {
+    return current_rate;
+}
+
+// Core 1 does not exist, so the pipeline must never hand it work: a block would wait for it forever.
+Core1Mode derive_core1_mode(void) {
+    return CORE1_MODE_IDLE;
+}
+
+// status_led.c's gpio_put(): DSPi blinks a Pico's LED pin, which here is the board's own LED.
+void z4_status_led_put(uint gpio, bool value) {
+    (void)gpio;
+    board_led_write(value);
 }
 
 uint32_t z4_host_rate(void) {
@@ -1311,6 +1364,63 @@ static void set_serial_string(void) {
     memcpy(usb_descriptor_str_serial, usb_serial_string, sizeof(usb_descriptor_str_serial));
 }
 
+// Between DSPi's start-up and its first pass. usb_sound_card_init() queued a rate change to its UAC1
+// default; the pipeline starts at the UAC2 clock's rate instead (48 kHz until the host sets it).
+void z4_loop_begin(void) {
+    rate_change_pending = false;
+    if (active_input_source == INPUT_SOURCE_USB && audio_state.freq != current_rate) {
+        z4_stream_restart();
+    }
+    irq_set_handler(IRQ_USB, usb_irq);
+    tusb_rhport_init_t dev_init = {.role = TUSB_ROLE_DEVICE, .speed = TUSB_SPEED_HIGH};
+    tusb_init(0, &dev_init);    // enables the USB IRQ in the interrupt controller
+    irq_global_enable();
+}
+
+// The head of every pass of DSPi's main loop: the Pi's clocks, captures and bench requests. The rest of the
+// pass, up to the next call, is the meter's services region.
+void z4_loop_pass(void) {
+    static bool in_pass;
+    if (in_pass) {
+        cpu_meter_leave(CPU_METER_SERVICES);
+        cpu_meter_tick();
+    }
+    in_pass = true;
+    uart_poll();
+    if (reboot_requested) {
+        board_delay_us(20000);
+        irq_global_disable();
+        tud_disconnect();
+        board_delay_us(50000);
+        arm_loader_handoff();
+        board_reboot();
+    }
+    sensors_refresh();
+    pll_out_poll();
+    pcm_rx_poll();
+    i2s_input_pi_poll();
+    pll_out_set_tracked(soft_vcxo_pi_tracking());
+    if (pll_out_reselect()) {
+        smi_out_reclock();      // 48 kHz moves between the integer row and C48 as trimming starts or stops
+    }
+    if (pll_out_watchdog() == PLL_WD_FALLBACK) {
+        smi_out_set_source(SMI_SRC_PLLD);   // PLLA keeps being rewritten: stay on PLLD until reboot
+    }
+    usb_watch();
+    if (spdif_monitor_request != 0xFFFFFFFFu) {
+        if (!input_source_is_spdif(active_input_source)) {
+            spdif_rx_pi_monitor(spdif_monitor_request != 0u);
+        }
+        spdif_monitor_request = 0xFFFFFFFFu;
+    }
+    if (smi_source_request != 0xFFFFFFFFu) {
+        smi_out_set_source(smi_source_request);
+        smi_source_request = 0xFFFFFFFFu;
+    }
+    shim_smi_pins_poll();
+    cpu_meter_enter();
+}
+
 int main(void) {
     clk_dump_boot_snapshot();   // clocks exactly as the firmware left them (PLLA plan phase 0)
 #if BCM_VERSION == 2837
@@ -1335,59 +1445,6 @@ int main(void) {
     // Outputs first, with interrupts on for its composer, so DSPi's slots start on the SMI's frame clock.
     shim_smi_start();
     irq_global_enable();
-    z4_dspi_init();
-
-    irq_set_handler(IRQ_USB, usb_irq);
-    tusb_rhport_init_t dev_init = {.role = TUSB_ROLE_DEVICE, .speed = TUSB_SPEED_HIGH};
-    tusb_init(0, &dev_init);    // enables the USB IRQ in the interrupt controller
-    irq_global_enable();
-
-    uint32_t last_toggle = board_micros();
-    int led_on = 1;
-    for (;;) {
-        sensors_refresh();
-        pll_out_poll();
-        pcm_rx_poll();
-        i2s_input_pi_poll();
-        pll_out_set_tracked(soft_vcxo_pi_tracking());
-        if (pll_out_reselect()) {
-            smi_out_reclock();      // 48 kHz moves between the integer row and C48 as trimming starts or stops
-        }
-        if (pll_out_watchdog() == PLL_WD_FALLBACK) {
-            smi_out_set_source(SMI_SRC_PLLD);   // PLLA keeps being rewritten: stay on PLLD until reboot
-        }
-        usb_watch();
-        if (spdif_monitor_request != 0xFFFFFFFFu) {
-            if (!input_source_is_spdif(active_input_source)) {
-                spdif_rx_pi_monitor(spdif_monitor_request != 0u);
-            }
-            spdif_monitor_request = 0xFFFFFFFFu;
-        }
-        if (smi_source_request != 0xFFFFFFFFu) {
-            smi_out_set_source(smi_source_request);
-            smi_source_request = 0xFFFFFFFFu;
-        }
-        service_producer(true);
-        cpu_meter_enter();
-        z4_dspi_service();
-        cpu_meter_leave(CPU_METER_SERVICES);
-        cpu_meter_tick();
-        uart_poll();
-
-        if (reboot_requested) {
-            board_delay_us(20000);
-            irq_global_disable();
-            tud_disconnect();
-            board_delay_us(50000);
-            arm_loader_handoff();
-            board_reboot();
-        }
-
-        uint32_t now = board_micros();
-        if (now - last_toggle >= (current_alt ? 125000u : 500000u)) {
-            last_toggle = now;
-            led_on = !led_on;
-            board_led_write(led_on);
-        }
-    }
+    pico_shim_flash_init();
+    z4_dspi_run();      // never returns
 }

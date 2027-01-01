@@ -20,11 +20,14 @@
 #include "hardware/irq.h"
 #include "hardware/pio.h"
 #include "hardware/pwm.h"
+#include "hardware/structs/bus_ctrl.h"
 #include "hardware/structs/nvic.h"
 #include "hardware/sync.h"
 #include "hardware/vreg.h"
+#include "hardware/watchdog.h"
 #include "pico/audio_spdif.h"
 #include "pico/audio_i2s_multi.h"
+#include "pico/audio_pwm_multi.h"
 #include "pico/i2c_slave.h"
 
 #include "board.h"
@@ -117,10 +120,18 @@ void busy_wait_ms(uint32_t delay_ms) {
 }
 
 timer_hw_t pico_shim_timer_hw;
+watchdog_hw_t pico_shim_watchdog_hw;
+bus_ctrl_hw_t pico_shim_bus_ctrl_hw;
+
+void watchdog_reboot(uint32_t pc, uint32_t sp, uint32_t delay_ms) {
+    (void)pc, (void)sp;
+    busy_wait_ms(delay_ms);
+    board_reboot();
+}
 
 int hardware_alarm_claim_unused(bool required) {
     (void)required;
-    return -1;      // no RP2350 alarms; DSPi's only user (the flash stall bracket) is not linked
+    return -1;      // no RP2350 alarms; DSPi's flash stall pump does without, and no flash write stalls here
 }
 
 uint hardware_alarm_get_irq_num(uint alarm_num) {
@@ -695,7 +706,7 @@ bool stdio_init_all(void) {
 }
 
 // ---------------------------------------------------------------------------------------------------
-// Flash: a RAM window over the top of a 4 MB part (see hardware/flash.h)
+// Flash: a RAM window over the top of a 4 MB part (see pico/platform.h)
 
 uint8_t pico_shim_flash_window[PICO_SHIM_FLASH_WINDOW_BYTES] __attribute__((aligned(FLASH_SECTOR_SIZE)));
 nvic_hw_t pico_shim_nvic_hw;
@@ -860,11 +871,10 @@ static void shim_output_clock_set_rate(uint32_t freq) {
 // output clock at the last read.
 
 // I2S ring frames are as the RP2350 library's, left-justified 32-bit L and R words. S/PDIF ring frames
-// are two words that the composer encodes. consumed_words counts the RP2350's words a frame, 4 for
-// S/PDIF, which is what DSPi's clock diagnostics expect.
-#define SHIM_RING_FUNCS(P, T, RING_FRAMES_, ERASE_AHEAD_, WORDS_PER_FRAME_)                              \
+// are two words that the composer encodes. consumed_words counts two words a frame for both, as there.
+#define SHIM_RING_FUNCS(P, T, RING_FRAMES_, ERASE_AHEAD_)                                                 \
     static void P##_shim_stamp_silence(T *inst, uint32_t e, uint32_t n) {                                 \
-        P##_stamp_silence_run((uint32_t *)inst->ring, e, n);                                              \
+        P##_stamp_run((uint32_t *)inst->ring, e, NULL, NULL, n);                                          \
     }                                                                                                     \
                                                                                                           \
     /* Brings consumed_frames up to the output clock. Interrupts must be masked. */                      \
@@ -876,7 +886,7 @@ static void shim_output_clock_set_rate(uint32_t freq) {
             return;                                                                                       \
         }                                                                                                 \
         inst->consumed_frames += frames;                                                                  \
-        inst->consumed_words += frames * (WORDS_PER_FRAME_);                                              \
+        inst->consumed_words += frames * 2u;                                                              \
     }                                                                                                     \
                                                                                                           \
     static void P##_shim_start(T *inst) {                                                                 \
@@ -957,7 +967,8 @@ static void shim_output_clock_set_rate(uint32_t freq) {
         inst->erased_frames = e + n;                                                                      \
     }                                                                                                     \
                                                                                                           \
-    void P##_ring_write_s32(T *inst, const int32_t *lr, uint32_t frames) {                                \
+    /* n frames from l and r, or as silence when l is NULL. */                                            \
+    static void P##_shim_write(T *inst, const int32_t *l, const int32_t *r, uint32_t frames) {            \
         uint32_t consumed = P##_ring_consumed_frames(inst);                                               \
         int32_t signed_fill = (int32_t)(inst->wr_frames - consumed);                                      \
         uint32_t fill = (signed_fill > 0) ? (uint32_t)signed_fill : 0u;                                   \
@@ -970,7 +981,7 @@ static void shim_output_clock_set_rate(uint32_t freq) {
             return;                                                                                       \
         }                                                                                                 \
         uint32_t w = inst->wr_frames;                                                                     \
-        P##_stamp_audio_run((uint32_t *)inst->ring, w, lr, frames);                                       \
+        P##_stamp_run((uint32_t *)inst->ring, w, l, r, frames);                                           \
         w += frames;                                                                                      \
         inst->wr_frames = w;                                                                              \
         uint32_t e = inst->erased_frames;                                                                 \
@@ -986,6 +997,14 @@ static void shim_output_clock_set_rate(uint32_t freq) {
         inst->recovery_prewrite_fill_frames = fill;                                                       \
         inst->snap_produced_frames = w;                                                                   \
         inst->snap_consumed_frames = consumed;                                                            \
+    }                                                                                                     \
+                                                                                                          \
+    void P##_ring_write_s32(T *inst, const int32_t *l, const int32_t *r, uint32_t frames) {               \
+        P##_shim_write(inst, l, r, frames);                                                               \
+    }                                                                                                     \
+                                                                                                          \
+    void P##_ring_write_silence(T *inst, uint32_t frames) {                                               \
+        P##_shim_write(inst, NULL, NULL, frames);                                                         \
     }
 
 // S/PDIF rings hold two words a frame, a sample and its status bit each (smi_frame.h), and the composer
@@ -1008,58 +1027,66 @@ static void spdif_set_status_rate(uint32_t freq) {  // channel status byte 3
     smi_spdif_silence_init(spdif_idle, spdif_channel_status);
 }
 
-static void audio_spdif_stamp_audio_run(uint32_t *ring, uint32_t w, const int32_t *lr, uint32_t n) {
-    smi_spdif_write(ring, PICO_AUDIO_SPDIF_RING_FRAMES, spdif_idle, w, lr, n);
-}
-
-static void audio_spdif_stamp_silence_run(uint32_t *ring, uint32_t e, uint32_t n) {
-    smi_spdif_write(ring, PICO_AUDIO_SPDIF_RING_FRAMES, spdif_idle, e, NULL, n);
+static void audio_spdif_stamp_run(uint32_t *ring, uint32_t w, const int32_t *l, const int32_t *r, uint32_t n) {
+    smi_spdif_write(ring, PICO_AUDIO_SPDIF_RING_FRAMES, spdif_idle, w, l, r, n);
 }
 
 // I2S words as pico_audio_i2s_multi stores them: the 24-bit sample left-justified, with 0x01 in the pad
 // byte so a DAC's zero-detect mute never latches.
 #define I2S_PAD_PATTERN 0x01u
 
-// Ring frames w to w + n - 1 from n stereo samples, or as silence when lr is NULL, 4 words at a time.
-static void audio_i2s_stamp(uint32_t *ring, uint32_t w, const int32_t *lr, uint32_t n) {
+// Ring frames w to w + n - 1 from n left and n right samples, or as silence when l is NULL, 4 frames at a time.
+static void audio_i2s_stamp_run(uint32_t *ring, uint32_t w, const int32_t *l, const int32_t *r, uint32_t n) {
     const uint32x4_t pad = vdupq_n_u32(I2S_PAD_PATTERN);
+    const uint32x4x2_t quiet = {{pad, pad}};
     while (n) {
         uint32_t at = w & (PICO_AUDIO_I2S_RING_FRAMES - 1u);
-        uint32_t run = MIN(n, PICO_AUDIO_I2S_RING_FRAMES - at), words = 2u * run, i = 0;
+        uint32_t run = MIN(n, PICO_AUDIO_I2S_RING_FRAMES - at), i = 0;
         uint32_t *f = &ring[at * 2u];
-        for (; i + 4u <= words; i += 4u) {
-            vst1q_u32(&f[i], lr ? vorrq_u32(vshlq_n_u32(vreinterpretq_u32_s32(vld1q_s32(&lr[i])), 8), pad) : pad);
+        if (l) {
+            for (; i + 4u <= run; i += 4u) {
+                uint32x4x2_t v;
+                v.val[0] = vorrq_u32(vshlq_n_u32(vreinterpretq_u32_s32(vld1q_s32(&l[i])), 8), pad);
+                v.val[1] = vorrq_u32(vshlq_n_u32(vreinterpretq_u32_s32(vld1q_s32(&r[i])), 8), pad);
+                vst2q_u32(&f[2u * i], v);
+            }
+            for (; i < run; i++) {
+                f[2u * i] = (uint32_t)l[i] << 8 | I2S_PAD_PATTERN;
+                f[2u * i + 1u] = (uint32_t)r[i] << 8 | I2S_PAD_PATTERN;
+            }
+            l += run;
+            r += run;
+        } else {
+            for (; i + 4u <= run; i += 4u) {
+                vst2q_u32(&f[2u * i], quiet);
+            }
+            for (; i < run; i++) {
+                f[2u * i] = f[2u * i + 1u] = I2S_PAD_PATTERN;
+            }
         }
-        for (; i < words; i++) {
-            f[i] = lr ? (uint32_t)lr[i] << 8 | I2S_PAD_PATTERN : I2S_PAD_PATTERN;
-        }
-        lr = lr ? lr + words : NULL;
         w += run;
         n -= run;
     }
 }
 
-static void audio_i2s_stamp_audio_run(uint32_t *ring, uint32_t w, const int32_t *lr, uint32_t n) {
-    audio_i2s_stamp(ring, w, lr, n);
-}
-
-static void audio_i2s_stamp_silence_run(uint32_t *ring, uint32_t e, uint32_t n) {
-    audio_i2s_stamp(ring, e, NULL, n);
-}
-
-// The last argument is the words a frame that consumed_words counts, 4 in the RP2350's S/PDIF frame.
-SHIM_RING_FUNCS(audio_spdif, audio_spdif_instance_t, PICO_AUDIO_SPDIF_RING_FRAMES, PICO_AUDIO_SPDIF_ERASE_AHEAD, 4u)
-SHIM_RING_FUNCS(audio_i2s, audio_i2s_instance_t, PICO_AUDIO_I2S_RING_FRAMES, PICO_AUDIO_I2S_ERASE_AHEAD, 2u)
+SHIM_RING_FUNCS(audio_spdif, audio_spdif_instance_t, PICO_AUDIO_SPDIF_RING_FRAMES, PICO_AUDIO_SPDIF_ERASE_AHEAD)
+SHIM_RING_FUNCS(audio_i2s, audio_i2s_instance_t, PICO_AUDIO_I2S_RING_FRAMES, PICO_AUDIO_I2S_ERASE_AHEAD)
 
 // ---------------------------------------------------------------------------------------------------
 // S/PDIF instances
 
 static audio_spdif_instance_t *spdif_instances[PICO_AUDIO_SPDIF_MAX_INSTANCES];
 static uint spdif_instance_count;
-static int8_t spdif_encoder_loaded[3] = {-1, -1, -1};
 
 static PIO pio_for_index(uint8_t index) {
     return index < NUM_PIOS ? PIO_INSTANCE(index) : pio0;
+}
+
+// A slot may run with no pin (AUDIO_SPDIF_PIN_NONE), which keeps its place in time.
+static void spdif_claim_pin(const audio_spdif_instance_t *inst) {
+    if (inst->pin != AUDIO_SPDIF_PIN_NONE) {
+        gpio_set_function(inst->pin, (gpio_function_t)pio_get_funcsel(inst->pio));
+    }
 }
 
 void audio_spdif_setup(audio_spdif_instance_t *inst, uint32_t sample_freq, const audio_spdif_config_t *config) {
@@ -1075,14 +1102,10 @@ void audio_spdif_setup(audio_spdif_instance_t *inst, uint32_t sample_freq, const
     inst->ring = (uint32_t *)config->ring_base;
     inst->underrun_frames = 0;
     inst->drop_frames = 0;
-    inst->pio_bmc = true;
     audio_spdif_ring_reset(inst);
-    gpio_set_function(config->pin, (gpio_function_t)pio_get_funcsel(inst->pio));
+    spdif_claim_pin(inst);
     pio_sm_claim(inst->pio, inst->pio_sm);
     dma_channel_claim(inst->dma_channel);
-    if (config->pio < 3u) {
-        spdif_encoder_loaded[config->pio] = 1;
-    }
     if (spdif_instance_count < PICO_AUDIO_SPDIF_MAX_INSTANCES) {
         spdif_instances[spdif_instance_count++] = inst;
     }
@@ -1104,13 +1127,9 @@ void audio_spdif_set_enabled(audio_spdif_instance_t *inst, bool enabled) {
     restore_interrupts(save);
 }
 
-void audio_spdif_change_pin(audio_spdif_instance_t *inst, uint new_pin) {
-    audio_spdif_attach_pin(inst, new_pin);
-}
-
 void audio_spdif_attach_pin(audio_spdif_instance_t *inst, uint new_pin) {
-    gpio_set_function(new_pin, (gpio_function_t)pio_get_funcsel(inst->pio));
     inst->pin = (uint8_t)new_pin;
+    spdif_claim_pin(inst);
     smi_pins_update();
 }
 
@@ -1161,14 +1180,6 @@ void audio_spdif_apply_pio_frequency(audio_spdif_instance_t *inst, uint32_t samp
     restore_interrupts(save);
 }
 
-void audio_spdif_select_encoder(uint pio_index, bool pio_bmc) {
-    (void)pio_index, (void)pio_bmc;
-}
-
-int audio_spdif_loaded_encoder(uint pio_index) {
-    return pio_index < 3u ? spdif_encoder_loaded[pio_index] : -1;
-}
-
 void audio_spdif_reset_dma_starvations(void) {
     for (uint i = 0; i < spdif_instance_count; i++) {
         spdif_instances[i]->underrun_frames = 0;
@@ -1194,7 +1205,7 @@ uint32_t audio_spdif_get_dma_starvations_instance(uint index) {
 }
 
 // ---------------------------------------------------------------------------------------------------
-// I2S instances and MCK
+// I2S instances
 
 static audio_i2s_instance_t *i2s_instances[PICO_AUDIO_I2S_MAX_INSTANCES];
 static uint i2s_instance_count;
@@ -1239,10 +1250,6 @@ void audio_i2s_set_enabled(audio_i2s_instance_t *inst, bool enabled) {
         pio_sm_set_enabled(inst->pio, inst->pio_sm, false);
     }
     restore_interrupts(save);
-}
-
-void audio_i2s_change_data_pin(audio_i2s_instance_t *inst, uint new_pin) {
-    audio_i2s_attach_data_pin(inst, new_pin);
 }
 
 void audio_i2s_attach_data_pin(audio_i2s_instance_t *inst, uint new_pin) {
@@ -1335,6 +1342,124 @@ int8_t audio_i2s_get_clock_master_index(void) {
 bool audio_i2s_extclk_framing_slipped(void) {
     return false;
 }
+void audio_i2s_extclk_stop(void) {}
+
+// ---------------------------------------------------------------------------------------------------
+// PWM output slots, which the Pi does not have. No rate has a K and TOP split and no pins make a pair, so
+// DSPi refuses the type (pwm_slot_check.c) and no instance is ever set up.
+
+int audio_pwm_pin_pair_slice(uint pin_l, uint pin_r) {
+    (void)pin_l, (void)pin_r;
+    return -1;
+}
+bool audio_pwm_rate_params(uint32_t sample_freq, uint32_t *k, uint32_t *top) {
+    (void)sample_freq, (void)k, (void)top;
+    return false;
+}
+bool audio_pwm_setup(audio_pwm_instance_t *inst, uint32_t sample_freq, const audio_pwm_config_t *config) {
+    (void)inst, (void)sample_freq, (void)config;
+    return false;
+}
+void audio_pwm_teardown(audio_pwm_instance_t *inst) {
+    (void)inst;
+}
+bool audio_pwm_apply_frequency(audio_pwm_instance_t *inst, uint32_t sample_freq) {
+    (void)inst, (void)sample_freq;
+    return false;
+}
+bool audio_pwm_attach_pins(audio_pwm_instance_t *inst, uint pin_l, uint pin_r) {
+    (void)inst, (void)pin_l, (void)pin_r;
+    return false;
+}
+void audio_pwm_quiesce(audio_pwm_instance_t *inst) {
+    (void)inst;
+}
+bool audio_pwm_set_level(audio_pwm_instance_t *inst, pwm_level_t level) {
+    (void)inst, (void)level;
+    return false;
+}
+void audio_pwm_ring_write_s32(audio_pwm_instance_t *inst, const int32_t *l, const int32_t *r, uint32_t frames) {
+    (void)inst, (void)l, (void)r, (void)frames;
+}
+void audio_pwm_ring_write_silence(audio_pwm_instance_t *inst, uint32_t frames) {
+    (void)inst, (void)frames;
+}
+uint32_t audio_pwm_ring_consumed_frames(audio_pwm_instance_t *inst) {
+    (void)inst;
+    return 0;
+}
+uint32_t audio_pwm_ring_consumed_words(audio_pwm_instance_t *inst) {
+    (void)inst;
+    return 0;
+}
+uint32_t audio_pwm_ring_reader_frames(audio_pwm_instance_t *inst) {
+    (void)inst;
+    return 0;
+}
+uint32_t audio_pwm_ring_fill_frames(audio_pwm_instance_t *inst) {
+    (void)inst;
+    return 0;
+}
+void audio_pwm_ring_reset(audio_pwm_instance_t *inst) {
+    (void)inst;
+}
+void audio_pwm_ring_skip(audio_pwm_instance_t *inst, uint32_t frames) {
+    (void)inst, (void)frames;
+}
+void audio_pwm_ring_silence_pump(audio_pwm_instance_t *inst, uint32_t max_frames) {
+    (void)inst, (void)max_frames;
+}
+uint32_t audio_pwm_enable_sync_prepare(audio_pwm_instance_t *instances[], uint count) {
+    (void)instances, (void)count;
+    return 0;
+}
+void audio_pwm_enable_sync_start(uint32_t slice_mask, io_rw_32 *pio_ctrl, uint32_t pio_bits) {
+    (void)slice_mask;
+    if (pio_bits) {
+        hw_set_bits(pio_ctrl, pio_bits);
+    }
+}
+void audio_pwm_enable_sync(audio_pwm_instance_t *instances[], uint count) {
+    (void)instances, (void)count;
+}
+void audio_pwm_set_enabled(audio_pwm_instance_t *inst, bool enabled) {
+    (void)inst, (void)enabled;
+}
+void audio_pwm_request_stop(audio_pwm_instance_t *inst) {
+    (void)inst;
+}
+bool audio_pwm_ramp_down_wait(audio_pwm_instance_t *instances[], uint count, uint32_t timeout_ms) {
+    (void)instances, (void)count, (void)timeout_ms;
+    return true;
+}
+bool audio_pwm_pump_start(void) {
+    return false;
+}
+void audio_pwm_pump_stop(void) {}
+uint32_t audio_pwm_pump_busy_us(void) {
+    return 0;
+}
+void audio_pwm_flash_silence(void) {}
+void audio_pwm_flash_resume(void) {}
+void audio_pwm_reset_dma_starvations(void) {}
+uint32_t audio_pwm_get_dma_starvations(void) {
+    return 0;
+}
+uint32_t audio_pwm_get_dma_starvations_instance(uint index) {
+    (void)index;
+    return 0;
+}
+uint32_t audio_pwm_get_late_writes(void) {
+    return 0;
+}
+uint32_t audio_pwm_get_late_writes_instance(uint index) {
+    (void)index;
+    return 0;
+}
+void audio_pwm_reset_late_writes(void) {}
+
+// ---------------------------------------------------------------------------------------------------
+// MCK
 
 // MCK comes from the SMI's clock (smi_out_mck()) on GPIO 4 or 5, whichever DSPi's MCK pin is. The Pi's
 // pin rules refuse any other, so a pin smi_out_mck_pin() cannot take leaves MCK where it was.
@@ -1393,7 +1518,7 @@ static uint16_t smi_ring[SMI_RING_FRAMES * SMI_FRAME_WORDS] __attribute__((secti
 static uint32_t smi_key[SMI_RING_FRAMES][SMI_FRAME_KEY_WORDS] __attribute__((aligned(64)));
 static uint32_t smi_key_adat[SMI_RING_FRAMES][SMI_FRAME_ADAT_WORDS] __attribute__((aligned(32)));
 
-extern uint8_t slot_ring_store[];   // usb_audio.c: one PICO_AUDIO_SPDIF_RING_BYTES ring per slot
+extern uint8_t slot_ring_store[][PICO_AUDIO_SPDIF_RING_BYTES];  // usb_audio.c: one ring per slot
 
 // The ADAT stream (z4/adat_output_pi.c, as DSPi's adat_output.c): DMA channel 13 into pio1 SM 1. The
 // composer plays the ring that channel was given from the frame the state machine was enabled, encoding
@@ -1409,7 +1534,6 @@ static volatile bool adat_on;
 // and LRCLK pins, and the ADAT pin while ADAT is enabled; a pin it no longer needs goes back to an input.
 // A layout other than the native one gives the composer a pin map, and its keys a lap of being stale.
 extern uint8_t i2s_bck_pin;             // DSPi: the outputs' BCK, LRCLK on the next pin
-uint8_t adat_output_pi_pin(void);       // z4/adat_output_pi.c: the pin ADAT was started on, 0xFF for none
 static smi_pinmap_t smi_map __attribute__((aligned(16)));
 static bool smi_map_on;
 static uint32_t smi_map_gen, smi_claimed;
@@ -1425,7 +1549,7 @@ static void shim_adat_enable(bool on) {
     adat_on = on && adat_ring && adat_ring_frames;
     // As on the RP2350, a stopped stream holds the pin low until ADAT is disabled, which frees it.
     if (adat_on) {
-        smi_adat_pin = adat_output_pi_pin();
+        smi_adat_pin = adat_output_hw_pin();
     } else if (!adat_output_config_enabled()) {
         smi_adat_pin = 0xFF;
     }
@@ -1440,7 +1564,7 @@ typedef struct {
 } comp_slot_t;
 
 static inline uint32_t smi_slot_of(const void *ring) {
-    return (uint32_t)((const uint8_t *)ring - slot_ring_store) / PICO_AUDIO_SPDIF_RING_BYTES;
+    return (uint32_t)((const uint8_t *)ring - slot_ring_store[0]) / PICO_AUDIO_SPDIF_RING_BYTES;
 }
 
 static inline bool smi_line_ok(uint32_t gpio) {
@@ -1508,7 +1632,8 @@ static uint32_t smi_gather(comp_slot_t *slots, bool *any_i2s) {
     for (uint i = 0; i < spdif_instance_count; i++) {
         audio_spdif_instance_t *inst = spdif_instances[i];
         uint32_t slot = smi_slot_of(inst->ring);
-        if (inst->enabled && inst->ring && slot < SMI_SLOTS) {
+        // A slot with no pin is left out, as its line may be another output's.
+        if (inst->enabled && inst->ring && slot < SMI_SLOTS && smi_line_ok(inst->pin)) {
             slots[n++] = (comp_slot_t){(const uint32_t *)inst->ring, inst->consumed_frames - inst->last_read_time_us,
                                        (uint8_t)slot, 0};
         }

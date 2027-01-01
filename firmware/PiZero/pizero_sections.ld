@@ -34,6 +34,8 @@ SECTIONS
     .bss (NOLOAD) : ALIGN(8) {
         __bss_start = .;
         *(.bss .bss.*)
+        __bss_aligned_start__ = .;  /* DSPi's audio_input.c clears this; here .bss holds it all, cleared at boot */
+        __bss_aligned_end__ = .;
         *(.slot_rings)          /* DSPi's output slot rings (z4), read only by the CPU */
         *(COMMON)
         . = ALIGN(8);

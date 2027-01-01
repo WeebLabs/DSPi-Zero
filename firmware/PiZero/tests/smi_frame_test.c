@@ -332,7 +332,7 @@ static uint32_t block_check(frames_fn fn, const char *name, const uint8_t status
     static uint32_t cells[BLOCK_RING * 4u], words[BLOCK_RING * 2u + 2u], idle[SMI_SPDIF_BLOCK][2];
     static uint32_t key[BLOCK_RING * SMI_FRAME_KEY_WORDS] __attribute__((aligned(32)));
     static uint16_t got[BLOCK_RING * 256u] __attribute__((aligned(64))), want[256];
-    int32_t lr[2u * 64u];
+    int32_t lr[2u * 64u], left[64], right[64];
     uint32_t w = rnd(), bad = 0, slot = rnd() % 4u, done = 0;
     smi_spdif_silence_init(idle, status);
     while (done < BLOCK_RING) {
@@ -341,9 +341,10 @@ static uint32_t block_check(frames_fn fn, const char *name, const uint8_t status
         n = n < BLOCK_RING - done ? n : BLOCK_RING - done;
         for (uint32_t j = 0; j < 2u * n; j++) {
             lr[j] = (int32_t)shaped(shape);
+            (j % 2u ? right : left)[j / 2u] = lr[j];
         }
         old_spdif_write(cells, BLOCK_RING, status, w, silence ? NULL : lr, n);
-        smi_spdif_write(words, BLOCK_RING, idle, w, silence ? NULL : lr, n);
+        smi_spdif_write(words, BLOCK_RING, idle, w, silence ? NULL : left, right, n);
         w += n;
         done += n;
     }
@@ -436,15 +437,16 @@ int main(void) {
             if (job.type[s] == SMI_SLOT_SPDIF) {
                 uint32_t idle[SMI_SPDIF_BLOCK][2], w = rnd() & ~7u;     // any block phase, ring frame 0
                 uint8_t status[5];
-                int32_t lr[2u * RUN];
+                int32_t lr[2u * RUN], left[RUN], right[RUN];
                 bool silence = rnd() % 4u == 0;
                 random_status(status);
                 smi_spdif_silence_init(idle, status);
                 for (uint32_t j = 0; j < 2u * RUN; j++) {
                     lr[j] = (int32_t)shaped(shape);
+                    (j % 2u ? right : left)[j / 2u] = lr[j];
                 }
                 old_spdif_write(cells[s], 8u, status, w, silence ? NULL : lr, RUN);
-                smi_spdif_write(buf[s], 8u, idle, w, silence ? NULL : lr, RUN);
+                smi_spdif_write(buf[s], 8u, idle, w, silence ? NULL : left, right, RUN);
             }
         }
         // ADAT frames from a random line level, as audio, as silence, or as one after the other.

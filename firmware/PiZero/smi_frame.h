@@ -53,9 +53,9 @@ static inline void smi_spdif_silence_init(uint32_t idle[SMI_SPDIF_BLOCK][2], con
 }
 
 // Ring frames w to w + n - 1 (w is the absolute frame number, whose block phase is w modulo 192) from n
-// stereo samples, or as silence when lr is NULL. ring_frames is a power of two.
+// left and n right samples, or as silence when l is NULL. ring_frames is a power of two.
 static inline void smi_spdif_write(uint32_t *ring, uint32_t ring_frames, const uint32_t idle[SMI_SPDIF_BLOCK][2],
-                                   uint32_t w, const int32_t *lr, uint32_t n) {
+                                   uint32_t w, const int32_t *l, const int32_t *r, uint32_t n) {
     uint32_t phase = w % SMI_SPDIF_BLOCK;
     while (n) {
         uint32_t at = w & (ring_frames - 1u), run = n;
@@ -64,15 +64,21 @@ static inline void smi_spdif_write(uint32_t *ring, uint32_t ring_frames, const u
         uint32_t *f = &ring[at * 2u];
         const uint32_t *from = &idle[0][0] + 2u * phase;
         uint32_t words = 2u * run, i = 0;
-        if (lr) {
-            for (; i + 4u <= words; i += 4u) {
-                uint32x4_t v = vshrq_n_u32(vshlq_n_u32(vreinterpretq_u32_s32(vld1q_s32(&lr[i])), 8), 4);
-                vst1q_u32(&f[i], veorq_u32(vld1q_u32(&from[i]), v));
+        if (l) {
+            for (; i + 8u <= words; i += 8u) {
+                uint32x4x2_t v = vld2q_u32(&from[i]);
+                uint32x4_t sl = vreinterpretq_u32_s32(vld1q_s32(&l[i / 2u]));
+                uint32x4_t sr = vreinterpretq_u32_s32(vld1q_s32(&r[i / 2u]));
+                v.val[0] = veorq_u32(v.val[0], vshrq_n_u32(vshlq_n_u32(sl, 8), 4));
+                v.val[1] = veorq_u32(v.val[1], vshrq_n_u32(vshlq_n_u32(sr, 8), 4));
+                vst2q_u32(&f[i], v);
             }
-            for (; i < words; i++) {
-                f[i] = from[i] ^ smi_spdif_sample(lr[i]);
+            for (; i < words; i += 2u) {
+                f[i] = from[i] ^ smi_spdif_sample(l[i / 2u]);
+                f[i + 1u] = from[i + 1u] ^ smi_spdif_sample(r[i / 2u]);
             }
-            lr += words;
+            l += run;
+            r += run;
         } else {
             for (; i + 4u <= words; i += 4u) {
                 vst1q_u32(&f[i], vld1q_u32(&from[i]));

@@ -1332,3 +1332,81 @@ All on the final image, which has no test code in it.
 
 **Not verified.** DSPi's servo against a real ADAT source, where the trim would sit near zero for long periods, since the loopback's trim wanders a few ppm. A rate change of the wire while in ADAT slave mode, which a loopback cannot make. Jitter above 4 kHz, and the waveform on any pin. *Update (2026-11-14): the S/PDIF input, and with it its servo on C48, was tested on the board after these runs and works.*
 
+
+## 33. DSPi v1.1.7
+
+*2027-01-01. Built, run under QEMU, and checked on the Zero 2 W.*
+
+The submodule moves from `release/v1.1.6` to the `v1.1.7` tag. Sections 1 to 32 describe the port as it was: their `REQ_` names and opcodes, `z4_mainloop.c` and `z4_globals.c` are gone.
+
+### The main loop is now DSPi's own
+
+`z4_mainloop.c` was a hand-written copy of the parts of DSPi's `main.c` that the Pi needed, and it had to follow every release. v1.1.7 rewrote much of `main.c`, so `z4/dspi_main.c` now includes that file as it stands. Macros ahead of the include redirect the calls that mean something else here:
+
+- **Each pass.** `watchdog_update()` runs the Pi's own work (PLLA watchdog and row choice, captures, bench requests, sensors, CPU meter). `watchdog_enable()`, which comes once before the loop, brings USB up.
+- **Audio delivery.** TinyUSB hands over received audio only inside `tud_task()`, so every delivery point runs it. A starting stream restarts the pipeline only at the main loop's own delivery points, not inside a handler that waits for a fade.
+- **External-clock I2S input.** The drain, the prefill's end and the delivery also wait until PLLA follows the master, as before.
+- **Left out.** The UART and I2C control interfaces and the control surfaces are stored but not polled. DSPi's mode never asks for Core 1.
+
+`main_z4.c` starts the hardware and calls `z4_dspi_run()`, which does not return.
+
+### What else changed
+
+- **Vendor requests** go to DSPi's `vendor/` pages. The page is in `wIndex`'s high byte. The bench requests (0x40 to 0x52) go to the device instead of the vendor interface and are as they were: their `wIndex` is an argument, not a page. `SYS.PLATFORM` still carries the board byte for a host that asks for 8 bytes, and `SYS.SYSTEM_STATUS` the VideoCore's clock, voltage and temperature.
+- **Rings** take separate left and right samples. What the composer reads is the same.
+- **PWM output slots** do not exist on the Pi. DSPi refuses the type because the shim offers no rate for it.
+- **The LED** blinks as DSPi's does, every 500 ms, and no longer faster while streaming.
+- **CPU meter.** An idle pass is longer than it was, so a pass under 6 us (was 3 us) counts as polling.
+- **Presets** still live in RAM and are lost at power-off.
+- **AC-3 and DTS** decoding is compiled in, as DSPi builds it, and has not been tried. Bluetooth, AirPlay and VBAN are not in the image, since they need the Pico W's radio.
+
+Defaults that differ from before: the master volume starts at -20 dB, I2S input has to be enabled (`INPUT.I2S_RX_ENABLE`) before it can be selected, and ADAT input has no pin until one is set (GPIO 20). A DSPi Console that speaks the paged protocol is needed.
+
+### Tools
+
+`tools/dspi_vendor.py` sends DSPi's commands by the names in its catalog (`DSPi/Documentation/protocol/dspi_commands.json`), reads the reason for a refusal from `SYS.LAST_RESULT`, and stops on an image older than v1.1.7. All the tools that talk to DSPi use it.
+
+### The image under QEMU
+
+`tests/run_qemu_boot.sh` builds the image with `tests/qemu_boot_test.c` inside and boots it under QEMU's `raspi3b`. The test plays a sine as the host and sends vendor commands from inside the image: 48, 96 and 44.1 kHz, output types, ADAT and MCK, effects, presets, every input (with no signal), pin moves and refusals, and the test signal. It ends with PASS or FAILED.
+
+It replaces USB, the SMI, the GPLEV0 captures and the USB feedback, so it says nothing about those, nor about timing. With `QEMU_ARGS="-icount shift=0"` an instruction takes one cycle, which shows the length of a pass but not the load on the real core.
+
+### Results on the board
+
+| Run | Result |
+|---|---|
+| `uac2_stream_check.py 3` | pass, High Speed, three stop and start cycles |
+| `smi_check.py` and `spdif_cs_check.py` at 48, 44.1 and 96 kHz | pass |
+| `adat_check.py --watch 10` | pass, channel 1 equal to slot 1's I2S word frame for frame at 48 kHz |
+| `mck_check.py`, `pin_assign_check.py` | pass |
+| `i2s_input_check.py --seconds 15`, loop, master and ext (44.1 kHz +40 ppm) | pass, 7.1 M samples checked, none wrong |
+| `adat_input_check.py --rates 48000,44100 --seconds 15`, master and slave, GPIO 16 wired to GPIO 20 (run before the two S/PDIF fixes below) | pass, 22.1 M samples, none wrong, no header error or lock loss in any run. One lock was lost and regained just after the first switch to ADAT, before the 48 kHz master run was measured |
+| `spdif_in_check.py` (no source) | pass |
+| `spdif_in_check.py --monitor` at 48, 44.1 and 96 kHz, GPIO 8 wired to GPIO 20 | pass, no decode or parity error, 2.67%, 2.48% and 5.04% of the CPU |
+| `spdif_in_check.py --source --watch 30`, an external source at 48 kHz on GPIO 20 | pass: locked within 0.1 s and throughout, no decode or parity error, no underrun, output clock steered about -5 ppm, 2.57% of the CPU |
+| The same source unplugged by hand and plugged in again, twice (gaps of 5.2 s and 4.0 s) | pass: one loss and one lock each time, locked 0.05 s and 0.03 s after the signal came back, then no loss for the remaining 26 s. Decode errors came only while the contact was being made or broken |
+| Output rate changed five times under a running receiver, same wire | followed each time, no decode or parity error |
+| `output_toggle_check.py`, 400 toggles | pass |
+| `smi_pll_check.py`, `pll_trim.py`, `pll_failover.py` | pass |
+| `pll_soak.py --minutes 5` | pass, a rate change every minute, no underrun, drop, late frame or watchdog event |
+
+| CPU load, one core at 1 GHz | 48 kHz | 96 kHz |
+|---|---|---|
+| idle | 0.77% | 1.62% |
+| stereo stream, defaults | 3.85% | 5.94% |
+| eight outputs on, crossfeed, leveller, loudness, tone, psybass and subharmonics | 12.06% | 20.08% |
+
+Found and fixed on the board:
+
+- The bench requests whose `wIndex` is above 255 were taken for DSPi pages and refused.
+- The firmware on this card measures every clock as 0, so `SYS.SYSTEM_STATUS` gave a CPU clock of 0. It now falls back to the rate the firmware has set.
+
+- The bench S/PDIF receiver claimed DSPi's capture arena. In v1.1.7 USB input holds that arena while it is the source, so the second claim panicked and the board stopped. The bench receiver now has its own FIFO.
+- `spdif_decode.c` could stop finding a stream for good. This was in the port before v1.1.7. A gap in the line while the cell was being measured, or a source that changed rate, left a cell length at which no run looked like a preamble's first, and only failed preambles led to a new measurement. It now measures again after 512 runs without a preamble. `spdif_decode_test.c` has six cases for it: the old decoder fails four, the new one passes all on the Mac and as ARM code under QEMU.
+
+DSPi's own S/PDIF input cannot be held on the board's own output. It locks within 0.1 s, restarts its outputs because it locked, and so cuts off the signal it is listening to. With an external source it holds (table above). In an earlier run that was interrupted, that source was lost and locked again three times, with 138 decode errors. The source may have been handled at the time, and a fresh start afterwards showed no loss.
+
+Before the first stream, slot 1's ring fill counts down without end. That is DSPi's: with no block written since a reset, it leaves the position to the first one.
+
+**Not tested.** ADAT input from a real source, an external S/PDIF source changing rate or at another rate than 48 kHz, AC-3 and DTS, listening, and DSPi Console.

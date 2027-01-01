@@ -6,7 +6,9 @@
 
 #include <stdint.h>
 
-#define CPU_METER_IDLE_CYCLES 3000u     // 3 us at the 1 GHz ARM clock
+// 6 us at the 1 GHz ARM clock. DSPi v1.1.7's idle passes run about 1,600 instructions (tests/run_qemu_boot.sh
+// with -icount), 2 to 4 us on this core; the smallest block of audio takes far longer.
+#define CPU_METER_IDLE_CYCLES 6000u
 #define CPU_METER_WINDOW_US 500000u
 
 enum { CPU_METER_PRODUCER, CPU_METER_SERVICES, CPU_METER_REGIONS };

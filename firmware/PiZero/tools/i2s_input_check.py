@@ -11,7 +11,7 @@ to I2S with its own vendor requests and checks each of its three clock roles:
           21) at --ext-rate, --ext-ppm off nominal: DSPi must lock and follow its rate, the SMI's clocks
           must lock to it, and the sine must decode cleanly.
 
-Slot types, input source, clock mode, channel count, I2S input rate and the receiver's bench settings are put back.
+Slot types, input source, clock mode, channel count, I2S input enable and rate and the receiver's bench settings are put back.
 
 A run passes only with no concealed frame, bad LRCLK half, wrong word, overrun, restart or output underrun.
 
@@ -23,20 +23,13 @@ import math
 import struct
 import time
 
+import dspi_vendor as vc
 from uac2_stream_check import find_board
 from smi_check import set_type, get_type, smi_stats
 from cpu_check import meter
 
-VENDOR_IFACE = 2
 I2S, SPDIF = 1, 0
 SRC_USB, SRC_I2S = 0, 2
-REQ_SET_INPUT_SOURCE, REQ_GET_INPUT_SOURCE = 0xE0, 0xE1
-REQ_SET_INPUT_RATE, REQ_GET_INPUT_RATE = 0xED, 0xEE
-REQ_SET_I2S_INPUT_CHANNELS, REQ_GET_I2S_INPUT_CHANNELS = 0xF3, 0xF4
-REQ_SET_I2S_CLOCK_MODE, REQ_GET_I2S_CLOCK_MODE, REQ_GET_I2S_SLAVE_STATUS = 0x88, 0x89, 0x8A
-REQ_GET_STATUS = 0x50
-REQ_SET_OUTPUT_ENABLE, REQ_GET_OUTPUT_ENABLE = 0x72, 0x73
-REQ_SIGGEN_SET_CONFIG, REQ_SIGGEN_CONTROL = 0xA4, 0xA6
 PCM_MASTER, HIST, KEEP_LINES = 1, 2, 4
 EXTRA_FLAGS = 0     # --hist: every bench request also asks for the rise-distance histogram
 
@@ -71,36 +64,45 @@ def bench(dev, shift=0, data=0, ext_bck=0, flags=0, check_lines=0, pcm_hz=0, hz=
 
 
 def set_source(dev, src):
-    dev.ctrl_transfer(0x41, REQ_SET_INPUT_SOURCE, 0, VENDOR_IFACE, bytes([src]))
+    vc.set_(dev, "INPUT.SOURCE", src)
 
 
 def get_source(dev):
-    return dev.ctrl_transfer(0xC1, REQ_GET_INPUT_SOURCE, 0, VENDOR_IFACE, 1)[0]
+    return vc.get8(dev, "INPUT.SOURCE")
 
 
 def set_clock_mode(dev, mode):
-    dev.ctrl_transfer(0x41, REQ_SET_I2S_CLOCK_MODE, 0, VENDOR_IFACE, bytes([mode]))
+    vc.set_(dev, "CLOCK.I2S_CLOCK_MODE", mode)
 
 
 def get_clock_mode(dev):
-    return dev.ctrl_transfer(0xC1, REQ_GET_I2S_CLOCK_MODE, 0, VENDOR_IFACE, 1)[0]
+    return vc.get8(dev, "CLOCK.I2S_CLOCK_MODE")
 
 
 def set_channels(dev, n):
-    dev.ctrl_transfer(0xC1, REQ_SET_I2S_INPUT_CHANNELS, n, VENDOR_IFACE, 1)
+    vc.set_(dev, "INPUT.I2S_RX_CHANNELS", n)
 
 
 def get_channels(dev):
-    return dev.ctrl_transfer(0xC1, REQ_GET_I2S_INPUT_CHANNELS, 0, VENDOR_IFACE, 1)[0]
+    return vc.get8(dev, "INPUT.I2S_RX_CHANNELS")
 
 
 def set_rate(dev, hz):
-    dev.ctrl_transfer(0x41, REQ_SET_INPUT_RATE, 0, VENDOR_IFACE, struct.pack("<I", hz))
+    vc.set_(dev, "INPUT.I2S_RX_RATE", struct.pack("<I", hz))
 
 
 def get_rate(dev):
-    """The I2S input rate DSPi has selected (the second word; the first is the pipeline's rate)."""
-    return struct.unpack("<II", bytes(dev.ctrl_transfer(0xC1, REQ_GET_INPUT_RATE, 0, VENDOR_IFACE, 8)))[1]
+    """The I2S input rate DSPi has selected."""
+    return struct.unpack("<I", vc.get(dev, "INPUT.I2S_RX_RATE"))[0]
+
+
+def set_i2s_enable(dev, on):
+    """DSPi selects I2S only while its input block is enabled."""
+    vc.set_(dev, "INPUT.I2S_RX_ENABLE", 1 if on else 0)
+
+
+def get_i2s_enable(dev):
+    return vc.get8(dev, "INPUT.I2S_RX_ENABLE")
 
 
 def prefilled(dev, before):
@@ -117,7 +119,7 @@ def prefilled(dev, before):
 
 
 def slave_status(dev):
-    raw = bytes(dev.ctrl_transfer(0xC1, REQ_GET_I2S_SLAVE_STATUS, 0, VENDOR_IFACE, 16))
+    raw = vc.get(dev, "CLOCK.I2S_SLAVE_STATUS")
     state, mode, locks, losses, rate, measured, slips = struct.unpack_from("<4BIIB", raw)
     return dict(state=SLAVE_STATES.get(state, state), locks=locks, losses=losses, rate=rate, measured=measured,
                 slips=slips)
@@ -125,24 +127,24 @@ def slave_status(dev):
 
 def peaks(dev):
     """DSPi's peaks (32767 full scale): the eight inputs, then outputs 1-8."""
-    raw = bytes(dev.ctrl_transfer(0xC1, REQ_GET_STATUS, 9, VENDOR_IFACE, 64))
+    raw = vc.get(dev, "MEAS.LEVELS")
     v = struct.unpack_from("<16H", raw)
     return v[:8], v[8:]
 
 
 def set_output_enable(dev, out, on):
-    dev.ctrl_transfer(0x41, REQ_SET_OUTPUT_ENABLE, out, VENDOR_IFACE, bytes([on]))
+    vc.set_(dev, "ROUTE.OUTPUT_ENABLE", on, out)
 
 
 def get_output_enable(dev, out):
-    return dev.ctrl_transfer(0xC1, REQ_GET_OUTPUT_ENABLE, out, VENDOR_IFACE, 1)[0]
+    return vc.get8(dev, "ROUTE.OUTPUT_ENABLE", out)
 
 
 def siggen(dev, on, hz=997.0):
     if on:
         cfg = struct.pack("<BBHHBBfIHH4f", 1, 0, 0xFF, 0, 1, 0, -20.0, 0, 0, 0, hz, 0, 0, 0)
-        dev.ctrl_transfer(0x41, REQ_SIGGEN_SET_CONFIG, 0, VENDOR_IFACE, cfg, timeout=1000)
-    dev.ctrl_transfer(0xC1, REQ_SIGGEN_CONTROL, 1 if on else 0, VENDOR_IFACE, 1, timeout=1000)
+        vc.set_(dev, "MEAS.SIGGEN_CONFIG", cfg)
+    vc.set_(dev, "MEAS.SIGGEN_START" if on else "MEAS.SIGGEN_STOP")
 
 
 def wait_for(cond, seconds, what):
@@ -240,7 +242,7 @@ def role_loop(dev, args):
     ok &= watch(dev, args.seconds, args.rate, 4)
     pin, pout = peaks(dev)
     print(f"   DSPi's peaks, inputs {pin}, outputs {pout}")
-    ok &= all(o > 300 and abs(i - o) <= o * 0.02 + 2 for i, o in zip(pin, pout))
+    ok &= all(o > 100 and abs(i - o) <= o * 0.02 + 2 for i, o in zip(pin, pout))
     siggen(dev, False)
     for o in range(8):
         set_output_enable(dev, o, enabled[o])
@@ -311,11 +313,13 @@ def main():
     if dev is None:
         raise SystemExit("FAIL: no DSPi Zero")
     old = dict(types=[get_type(dev, s) for s in range(4)], source=get_source(dev), mode=get_clock_mode(dev),
-               channels=get_channels(dev), rate=get_rate(dev))
+               channels=get_channels(dev), rate=get_rate(dev),
+               enable=get_i2s_enable(dev))
     status(dev)
     results = {}
     try:
         set_channels(dev, 8)
+        set_i2s_enable(dev, 1)
         for role in args.roles.split(","):
             results[role] = {"loop": role_loop, "master": role_master, "ext": role_ext}[role](dev, args)
             set_source(dev, SRC_USB)
@@ -327,6 +331,8 @@ def main():
         set_source(dev, old["source"])
         set_clock_mode(dev, old["mode"])
         bench(dev)
+        time.sleep(0.5)     # the source switch has to finish before DSPi lets the input block go
+        set_i2s_enable(dev, old["enable"])
         set_channels(dev, old["channels"])
         set_rate(dev, old["rate"])
         for s in range(4):

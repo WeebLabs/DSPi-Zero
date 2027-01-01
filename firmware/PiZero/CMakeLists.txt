@@ -208,8 +208,8 @@ pizero_image(pizero_uac2)
 
 # Z4: DSPi's RP2350 float pipeline on the UAC2 front end. DSPi's sources are compiled unchanged, as
 # RP2350 (PICO_RP2350=1), against stand-in Pico SDK headers in pico_shim/. Received audio is decoded
-# into the pipeline every millisecond and the output rings are drained by the system timer, standing
-# in for the outputs. Loaded over USB (not staged on the SD card). Zero 2 W only, see below.
+# into the pipeline every millisecond, DSPi's own main loop runs it (z4/dspi_main.c), and the outputs
+# leave on the SMI. Loaded over USB (not staged on the SD card). Zero 2 W only, see below.
 if(PIZERO_BOARD STREQUAL "zero2")
     set(PICO_EXTRAS_DIR ${CMAKE_CURRENT_LIST_DIR}/../../DSPi/firmware/pico-extras/src/rp2_common)
     set(Z4_DSPI_FILES
@@ -230,7 +230,7 @@ if(PIZERO_BOARD STREQUAL "zero2")
         rta_fft.c
         rta_bass.c
         output_latency.c
-        pdm_generator.c
+        core1_worker.c
         audio_input.c
         spdif_input.c
         i2s_input.c
@@ -238,9 +238,59 @@ if(PIZERO_BOARD STREQUAL "zero2")
         input_servo.c
         notify.c
         bg_job.c
-        vendor_commands.c
         bulk_params.c
-        flash_storage.c
+        flash_write.c
+        flash_records.c
+        crc32.c
+        preset_store.c
+        preset_import.c
+        settings_import.c
+        settings_log.c
+        settings_records.c
+        sound_records.c
+        wiring_record.c
+        save_policy.c
+        restart.c
+        channel_links.c
+        channel_links_apply.c
+        spatial.c
+        tone.c
+        matrix_mix.c
+        dsp_pair_runs.c
+        pwm_slot_check.c
+        status_led.c
+        cs_automation.c
+        ac3_config.c
+        codec_stream.c
+        ac3/parse.c
+        ac3/bitstream.c
+        ac3/bit_allocate.c
+        ac3/downmix.c
+        ac3/imdct.c
+        ac3/crc.c
+        ac3/ac3_decoder.c
+        dts/parse.c
+        dts/bitstream.c
+        dts/qmf.c
+        dts/dts_decoder.c
+        vendor/vc_core.c
+        vendor/vc_usb.c
+        vendor/vc_bulk.c
+        vendor/vc_pins.c
+        vendor/vc_page_sys.c
+        vendor/vc_page_store.c
+        vendor/vc_page_input.c
+        vendor/vc_page_output.c
+        vendor/vc_page_route.c
+        vendor/vc_page_filter.c
+        vendor/vc_page_dyn.c
+        vendor/vc_page_fx.c
+        vendor/vc_page_meas.c
+        vendor/vc_page_cs.c
+        vendor/vc_page_xport.c
+        vendor/vc_page_clock.c
+        vendor/vc_page_link.c
+        vendor/vc_page_diag.c
         usb_feedback_controller.c
         input_source_names.c
         lg_sound_sync.c
@@ -255,8 +305,9 @@ if(PIZERO_BOARD STREQUAL "zero2")
     )
     list(TRANSFORM Z4_DSPI_FILES PREPEND ${DSPI_DIR}/ OUTPUT_VARIABLE Z4_DSPI_SRC)
 
-    add_library(dspi_z4 STATIC ${Z4_DSPI_SRC})
-    # build_info.h (REQ_GET_BUILD_INFO), stamped by DSPi's own script on every build, as DSPi does.
+    # main.c comes in through z4/dspi_main.c, which redirects the calls that differ here.
+    add_library(dspi_z4 STATIC ${Z4_DSPI_SRC} z4/dspi_main.c)
+    # build_info.h (SYS.BUILD_INFO), stamped by DSPi's own script on every build, as DSPi does.
     set(Z4_GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/z4_generated)
     add_custom_target(dspi_z4_build_info
         COMMAND ${CMAKE_COMMAND} -DREPO_DIR=${DSPI_DIR} -DOUT_FILE=${Z4_GENERATED_DIR}/build_info.h
@@ -299,6 +350,8 @@ if(PIZERO_BOARD STREQUAL "zero2")
         ${DSPI_DIR}
         ${PICO_EXTRAS_DIR}/pico_audio_spdif_multi/include
         ${PICO_EXTRAS_DIR}/pico_audio_i2s_multi/include
+        ${PICO_EXTRAS_DIR}/pico_audio_pwm_multi/include
+        ${DSPI_DIR}/vendor
         ${PICO_EXTRAS_DIR}/pico_spdif_rx
     )
     # This also makes vendor requests report WIRE_PLATFORM_RP2350 (1), so an unpatched DSPi Console
@@ -313,7 +366,7 @@ if(PIZERO_BOARD STREQUAL "zero2")
     target_compile_options(dspi_z4 PRIVATE ${COMMON_FLAGS} -fhosted -O2 -g -std=gnu17 -fcommon -w)
     target_link_libraries(dspi_z4 PUBLIC m)
     # Per-file optimisation as in firmware/DSPi/CMakeLists.txt.
-    foreach(f usb_audio.c vendor_commands.c audio_pipeline.c crossfeed.c loudness.c psybass.c leveller.c crossover.c
+    foreach(f usb_audio.c audio_pipeline.c crossfeed.c spatial.c leveller.c crossover.c
               spdif_input.c i2s_input.c input_servo.c lg_sound_sync.c dac_hw_mute.c siggen.c upmix.c
               adat_input.c loopback.c)
         set_property(SOURCE ${DSPI_DIR}/${f} APPEND PROPERTY COMPILE_OPTIONS -O3)
@@ -321,27 +374,40 @@ if(PIZERO_BOARD STREQUAL "zero2")
     # audio_pipeline.c's loops are one VFP chain a sample, and the in-order A53 waits out each chain.
     # Unrolled, GCC overlaps several samples' chains. The arithmetic is the same (bring-up section 29).
     set_property(SOURCE ${DSPI_DIR}/audio_pipeline.c APPEND PROPERTY COMPILE_OPTIONS -funroll-loops)
-    foreach(f dsp_pipeline.c subharm.c tube.c rta_bass.c)
+    foreach(f dsp_pipeline.c dsp_pair_runs.c subharm.c tube.c rta_bass.c rta_fft.c matrix_mix.c loudness.c psybass.c)
         set_property(SOURCE ${DSPI_DIR}/${f} APPEND PROPERTY COMPILE_OPTIONS -O3 -ffp-contract=off)
+    endforeach()
+    # The AC-3 and DTS decoders and the stream layer they share, as DSPi builds them.
+    foreach(f ${Z4_DSPI_FILES})
+        if(f MATCHES "^(ac3|dts)/|^codec_stream.c$")
+            set_property(SOURCE ${DSPI_DIR}/${f} APPEND PROPERTY COMPILE_OPTIONS -O2 -ffp-contract=off)
+        endif()
     endforeach()
     # usb_audio.c holds the pipeline's globals and usb_sound_card_init(), and also DSPi's UAC1 class
     # driver. Its driver hook is renamed so the image keeps its own vendor driver, its tud_init()
-    # becomes a no-op because main_z4.c brings USB up itself, and main_z4.c answers
-    # usb_audio_stream_active() from the UAC2 consumer.
+    # becomes a no-op because main_z4.c brings USB up itself. main_z4.c also answers for the
+    # received audio and the notifications, from UAC2, and for Core 1, which does not exist here.
     set_property(SOURCE ${DSPI_DIR}/usb_audio.c APPEND PROPERTY COMPILE_DEFINITIONS
         usbd_app_driver_get_cb=dspi_uac1_driver_get_cb
         tud_rhport_init=dspi_z4_tud_rhport_init
         usb_audio_stream_active=dspi_uac1_stream_active
+        usb_audio_drain_ring=dspi_uac1_drain_ring
+        usb_audio_flush_ring=dspi_uac1_flush_ring
+        usb_audio_get_selected_rate=dspi_uac1_selected_rate
+        usb_notify_tick=dspi_uac1_notify_tick
+        derive_core1_mode=dspi_derive_core1_mode
     )
+    # status_led.c blinks a Pico's GPIO 25. main_z4.c puts it on the Pi's LED.
+    set_property(SOURCE ${DSPI_DIR}/status_led.c APPEND PROPERTY COMPILE_DEFINITIONS gpio_put=z4_status_led_put)
 
-    # vendor_commands.c answers every vendor request on EP0. Its entry point is renamed so main_z4.c's
+    # vc_usb.c answers every vendor request on EP0. Its entry point is renamed so main_z4.c's
     # callback can serve the bench requests (0x4F, 0x40) first and pass everything else on.
-    set_property(SOURCE ${DSPI_DIR}/vendor_commands.c APPEND PROPERTY COMPILE_DEFINITIONS
+    set_property(SOURCE ${DSPI_DIR}/vendor/vc_usb.c APPEND PROPERTY COMPILE_DEFINITIONS
         tud_vendor_control_xfer_cb=dspi_vendor_control_xfer_cb
     )
 
     # usb_descriptors.c is linked only for its serial string buffer and MS OS 2.0 descriptor set, which
-    # vendor_commands.c returns. The image enumerates with uac2's descriptors, so DSPi's callbacks are
+    # the vendor commands return. The image enumerates with uac2's descriptors, so DSPi's callbacks are
     # renamed out of the way and dropped by the linker.
     set_property(SOURCE ${DSPI_DIR}/usb_descriptors.c APPEND PROPERTY COMPILE_DEFINITIONS
         tud_descriptor_bos_cb=dspi_tud_descriptor_bos_cb
@@ -350,14 +416,29 @@ if(PIZERO_BOARD STREQUAL "zero2")
         tud_descriptor_string_cb=dspi_tud_descriptor_string_cb
     )
 
-    add_executable(pizero_z4 ${PLATFORM_SRC} irq.c mem_ops.c pcm_out.c pcm_rx.c i2s_rx_decode.c i2s_rx_decode_a32.S z4/i2s_input_pi.c pll_out.c smi_out.c z4/main_z4.c z4/clk_dump.c z4/z4_prof.c z4/z4_mainloop.c z4/z4_globals.c z4/platform_pins_pi.c z4/dspi_standins.c z4/pcm_capture_pi.c z4/spdif_rx_pi.c z4/adat_input_pi.c adat_decode.c adat_decode_a32.S z4/adat_output_pi.c z4/soft_vcxo_pi.c z4/cpu_meter.c spdif_decode.c spdif_decode_a32.S smi_frame_a32.S pico_shim/pico_shim.c uac2/usb_descriptors.c)
-    target_include_directories(pizero_z4 BEFORE PRIVATE ${CMAKE_CURRENT_LIST_DIR}/uac2 ${CMAKE_CURRENT_LIST_DIR}/pico_shim)
-    target_link_libraries(pizero_z4 PRIVATE dspi_z4 tinyusb_uac2)
-    target_link_options(pizero_z4 PRIVATE -Wl,--wrap=dcd_event_handler)    # USB event accounting, main_z4.c
+    set(Z4_SRC ${PLATFORM_SRC} irq.c mem_ops.c pcm_out.c pcm_rx.c i2s_rx_decode.c i2s_rx_decode_a32.S z4/i2s_input_pi.c pll_out.c smi_out.c z4/main_z4.c z4/clk_dump.c z4/z4_prof.c z4/platform_pins_pi.c z4/dspi_standins.c z4/pcm_capture_pi.c z4/spdif_rx_pi.c z4/adat_input_pi.c adat_decode.c adat_decode_a32.S z4/adat_output_pi.c z4/soft_vcxo_pi.c z4/cpu_meter.c spdif_decode.c spdif_decode_a32.S smi_frame_a32.S pico_shim/pico_shim.c uac2/usb_descriptors.c)
     set_property(SOURCE mem_ops.c APPEND PROPERTY COMPILE_OPTIONS -fno-builtin -fno-tree-loop-distribute-patterns)
     set_property(SOURCE i2s_rx_decode.c APPEND PROPERTY COMPILE_DEFINITIONS I2S_RX_A32)   # the assembly scan and frame builder
     set_property(SOURCE adat_decode.c APPEND PROPERTY COMPILE_DEFINITIONS ADAT_DECODE_A32)   # the assembly group reader
-    pizero_image(pizero_z4)
+    function(z4_image target)
+        target_include_directories(${target} BEFORE PRIVATE ${CMAKE_CURRENT_LIST_DIR}/uac2 ${CMAKE_CURRENT_LIST_DIR}/pico_shim)
+        target_link_libraries(${target} PRIVATE dspi_z4 tinyusb_uac2)
+        target_link_options(${target} PRIVATE -Wl,--wrap=dcd_event_handler)    # USB event accounting, main_z4.c
+        pizero_image(${target})
+    endfunction()
+    add_executable(pizero_z4 ${Z4_SRC})
+    z4_image(pizero_z4)
+
+    # The same image with a test inside that drives it under QEMU: tests/run_qemu_boot.sh.
+    option(PIZERO_QEMU_TEST "Build pizero_z4_qemu, the image with tests/qemu_boot_test.c inside" OFF)
+    if(PIZERO_QEMU_TEST)
+        add_executable(pizero_z4_qemu ${Z4_SRC} tests/qemu_boot_test.c)
+        z4_image(pizero_z4_qemu)
+        foreach(f shim_smi_start tusb_rhport_init pcm_capture_start i2s_input_pi_enable uart_poll
+                  tud_audio_n_available tud_audio_n_read)
+            target_link_options(pizero_z4_qemu PRIVATE -Wl,--wrap=${f})
+        endforeach()
+    endif()
 else()
     # ARM1176 cannot assemble usb_audio.c's RP2350 24-bit unpack (inline sbfx/bfi need ARMv6T2).
     message(STATUS "pizero_z4 is built for PIZERO_BOARD=zero2 only")

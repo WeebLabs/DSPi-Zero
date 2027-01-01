@@ -19,7 +19,6 @@ static bool in(uint8_t pin, uint32_t first, uint32_t last) {
 bool dspi_platform_pin_valid(uint8_t fn, uint8_t pin) {
     switch (fn) {
         case DSPI_PIN_FN_OUTPUT:
-        case DSPI_PIN_FN_PDM:
         case DSPI_PIN_FN_ADAT_OUT:
         case DSPI_PIN_FN_I2S_CLK:
             return in(pin, SMI_FIRST, SMI_LAST);

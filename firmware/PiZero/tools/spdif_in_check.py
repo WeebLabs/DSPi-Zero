@@ -4,7 +4,7 @@ that samples GPIO 20 at 125 MHz and decodes in software.
 
 Usage: python3.14 firmware/PiZero/tools/spdif_in_check.py [--monitor | --source [--watch S]] [--rates ...]
 
-With no wiring: switches DSPi's input to S/PDIF with REQ_SET_INPUT_SOURCE and checks that the receiver
+With no wiring: switches DSPi's input to S/PDIF with INPUT.SOURCE and checks that the receiver
 captures at 125 MHz, finds no signal, and costs little; then switches back to USB and checks a tone plays
 cleanly. --monitor needs a jumper from GPIO 8 (header pin 24, slot 1's S/PDIF out) to GPIO 20 (header pin
 38): it runs the receiver as a bench monitor on the board's own output while a tone plays straight to the
@@ -18,11 +18,11 @@ import struct
 import sys
 import time
 
+import dspi_vendor as vc
 from uac2_stream_check import Tone, find_board
-from smi_check import VENDOR_IFACE, get_type, set_type, smi_stats
+from smi_check import get_type, set_type, smi_stats
 import pll_check as p
 
-REQ_SET_INPUT_SOURCE, REQ_GET_INPUT_SOURCE, REQ_GET_SPDIF_RX_STATUS = 0xE0, 0xE1, 0xE2
 FIELDS = ("magic running state dma_channel samples_lo samples_hi subframes decode_errors cell_q8 blocks samp_freq "
           "samp_freq_actual_mhz parity_errors fifo_used irqs decode_us pcm_cs dma_debug monitor").split()
 LIB_STATES = ("no signal", "waiting stable", "STABLE")
@@ -44,16 +44,16 @@ def rx(dev):
 
 
 def dspi_rx(dev):
-    raw = bytes(dev.ctrl_transfer(0xC1, REQ_GET_SPDIF_RX_STATUS, 0, VENDOR_IFACE, 16))
+    raw = vc.get(dev, "INPUT.SPDIF_RX_STATUS")
     return dict(state=raw[0], input_source=raw[1], lock_count=raw[2], loss_count=raw[3])
 
 
 def set_source(dev, src):
-    dev.ctrl_transfer(0x41, REQ_SET_INPUT_SOURCE, 0, VENDOR_IFACE, bytes([src]))
+    vc.set_(dev, "INPUT.SOURCE", src)
 
 
 def get_source(dev):
-    return dev.ctrl_transfer(0xC1, REQ_GET_INPUT_SOURCE, 0, VENDOR_IFACE, 1)[0]
+    return vc.get8(dev, "INPUT.SOURCE")
 
 
 def rates(a, b):

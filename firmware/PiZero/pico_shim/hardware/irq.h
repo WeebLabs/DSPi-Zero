@@ -22,3 +22,4 @@ void irq_set_pending(uint num);
 
 #define DMA_IRQ_0 10u     // RP2350 numbering, only ever passed back to the calls above
 #define DMA_IRQ_1 11u
+#define USBCTRL_IRQ 14u    // the Pi's USB interrupt stays on; main_z4.c skips its feedback during a type switch

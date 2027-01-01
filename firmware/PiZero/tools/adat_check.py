@@ -2,7 +2,7 @@
 """ADAT output on the SMI: DSPi's ADAT stream on SD8 (GPIO 16), one bit per SMI word at 256 fs.
 
 Usage: python3.14 firmware/PiZero/tools/adat_check.py [--rates 48000,44100,96000] [--watch SECONDS]
-Puts slot 0 on I2S, enables ADAT with DSPi's REQ_SET_ADAT_ENABLE and plays a 1 kHz tone straight to the Pi
+Puts slot 0 on I2S, enables ADAT with DSPi's OUTPUT.ADAT_TX_ENABLE and plays a 1 kHz tone straight to the Pi
 (the Mac's default output is not changed). From composed SMI frames it decodes every ADAT frame (sync, the
 forced 1 bits, eight 24-bit channels) and slot 0's I2S left word. DSPi holds ADAT a fixed 96 frames behind
 slot 0, which at 48 kHz is exactly two periods of the tone, so ADAT channel 1 must equal the I2S word frame
@@ -15,18 +15,17 @@ import struct
 import sys
 import time
 
+import dspi_vendor as vc
 from uac2_stream_check import Tone, find_board
-from smi_check import VENDOR_IFACE, get_type, set_type, smi_stats, snapshot
+from smi_check import get_type, set_type, smi_stats, snapshot
 import pll_check as p
 
-REQ_SET_ADAT_ENABLE, REQ_GET_ADAT_ENABLE, REQ_SET_ADAT_PIN, REQ_GET_ADAT_STATUS = 0xCA, 0xCB, 0xCC, 0xCE
 ADAT_BIT = 8
 LEAD = 96
 
 
 def adat_status(dev):
-    raw = bytes(dev.ctrl_transfer(0xC1, REQ_GET_ADAT_STATUS, 0, VENDOR_IFACE, 8))
-    en, active, pin, rate_ok, resyncs, slips = struct.unpack("<4B2H", raw)
+    en, active, pin, rate_ok, resyncs, slips = struct.unpack("<4B2H", vc.get(dev, "OUTPUT.ADAT_TX_STATUS"))
     return dict(enabled=en, active=active, pin=pin, rate_ok=rate_ok, resyncs=resyncs, slips=slips)
 
 
@@ -156,26 +155,26 @@ def main():
         return 1
     failures = []
     old_types = [get_type(dev, i) for i in range(4)]
-    old_enable = dev.ctrl_transfer(0xC1, REQ_GET_ADAT_ENABLE, 0, VENDOR_IFACE, 1)[0]
+    old_enable = vc.get8(dev, "OUTPUT.ADAT_TX_ENABLE")
     print(f"found: slot types {old_types}, ADAT {adat_status(dev)}, GPIO 16 function {gpio16(dev)}")
     try:
         set_type(dev, 0, 1)
         time.sleep(0.5)
-        st = dev.ctrl_transfer(0xC1, REQ_SET_ADAT_ENABLE, 1, VENDOR_IFACE, 1)[0]
-        if st != 0:
-            print(f"FAIL: REQ_SET_ADAT_ENABLE returned {st}")
+        st = vc.try_set(dev, "OUTPUT.ADAT_TX_ENABLE", 1)
+        if st != vc.VC_OK:
+            print(f"FAIL: ADAT output not enabled: {vc.result_name(st)}")
             return 1
         time.sleep(0.5)
         for r in args.rates.split(","):
             check_rate(dev, int(r), args.watch, failures)
-        dev.ctrl_transfer(0xC1, REQ_SET_ADAT_ENABLE, 0, VENDOR_IFACE, 1)
+        vc.set_(dev, "OUTPUT.ADAT_TX_ENABLE", 0)
         time.sleep(0.5)
         fn = gpio16(dev)
         print(f"ADAT disabled: GPIO 16 function {fn} {'(released) ok' if fn == 0 else 'STILL CLAIMED'}")
         if fn != 0:
             failures.append("GPIO 16 still on the SMI with ADAT disabled")
     finally:
-        dev.ctrl_transfer(0xC1, REQ_SET_ADAT_ENABLE, old_enable, VENDOR_IFACE, 1)
+        vc.set_(dev, "OUTPUT.ADAT_TX_ENABLE", old_enable)
         for i, t in enumerate(old_types):
             if get_type(dev, i) != t:
                 set_type(dev, i, t)

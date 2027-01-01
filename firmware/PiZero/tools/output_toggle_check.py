@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Output enable toggling, as the matrix mixer does it (REQ_SET_OUTPUT_ENABLE), while a tone plays straight to
+"""Output enable toggling, as the matrix mixer does it (ROUTE.OUTPUT_ENABLE), while a tone plays straight to
 the Pi (the Mac's default output is not changed). Each toggle can ask for DSPi's Core 1 modes, which the Pi
 does not have; the board must keep answering and keep streaming. Output states are put back afterwards.
 
@@ -10,19 +10,19 @@ import random
 import sys
 import time
 
+import dspi_vendor as vc
 from uac2_stream_check import Tone, find_board
-from smi_check import VENDOR_IFACE, smi_stats
+from smi_check import smi_stats
 
-REQ_SET_OUTPUT_ENABLE, REQ_GET_OUTPUT_ENABLE = 0x72, 0x73
-OUTPUTS = 9     # 8 outputs and PDM
+OUTPUTS = 8
 
 
 def get_enable(dev, out):
-    return dev.ctrl_transfer(0xC1, REQ_GET_OUTPUT_ENABLE, out, VENDOR_IFACE, 1)[0]
+    return vc.get8(dev, "ROUTE.OUTPUT_ENABLE", out)
 
 
 def set_enable(dev, out, on):
-    dev.ctrl_transfer(0x41, REQ_SET_OUTPUT_ENABLE, out, VENDOR_IFACE, bytes([1 if on else 0]))
+    vc.set_(dev, "ROUTE.OUTPUT_ENABLE", 1 if on else 0, out)
 
 
 def main():
@@ -65,8 +65,8 @@ def main():
     finally:
         tone.stop()
         if not failed:
-            for o, v in enumerate(before):
-                set_enable(dev, o, v)
+            for o, on in enumerate(before):
+                set_enable(dev, o, on)
             print(f"output enables put back: {[get_enable(dev, o) for o in range(OUTPUTS)]}")
     print(f"FAIL: {failed}" if failed else "PASS")
     return 1 if failed else 0

@@ -20,6 +20,8 @@ extern uart_hw_t pico_shim_uart_hw[2];
 
 typedef enum { UART_PARITY_NONE, UART_PARITY_EVEN, UART_PARITY_ODD } uart_parity_t;
 
+#define UART_UARTFR_BUSY_BITS 0x00000008u
+
 #define UART0_IRQ 33u
 #define UART1_IRQ 34u
 

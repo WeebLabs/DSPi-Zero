@@ -26,6 +26,8 @@ extern pio_hw_t pico_shim_pio_hw[3];
 #define NUM_PIO_STATE_MACHINES 4u
 #define PIO_NUM(pio) ((uint)((pio) - pico_shim_pio_hw))
 #define PIO_INSTANCE(n) (&pico_shim_pio_hw[(n)])
+#define PIO_CTRL_SM_ENABLE_LSB 0u
+#define PIO_CTRL_CLKDIV_RESTART_LSB 8u
 
 typedef struct {
     uint32_t clkdiv;
@@ -106,6 +108,9 @@ static inline uint pio_encode_jmp(uint addr) {
 }
 static inline uint pio_get_dreq(PIO pio, uint sm, bool is_tx) {
     return PIO_NUM(pio) * 8u + (is_tx ? 0u : 4u) + sm;
+}
+static inline PIO pio_get_instance(uint instance) {
+    return PIO_INSTANCE(instance);
 }
 static inline uint pio_get_funcsel(PIO pio) {
     return GPIO_FUNC_PIO0 + PIO_NUM(pio);

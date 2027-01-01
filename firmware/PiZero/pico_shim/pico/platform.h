@@ -49,6 +49,18 @@
 
 static inline void tight_loop_contents(void) {}
 
+// The Pico 2's flash size, also read by the assembler (DSPi's flash_write.c), so a plain number. Only the
+// top PICO_SHIM_FLASH_WINDOW_BYTES are backed, by a RAM array that XIP_BASE is offset against, so flash
+// offsets match the RP2350 build. DSPi's stored regions are the top 58 sectors (flash_layout.h).
+#ifndef PICO_FLASH_SIZE_BYTES
+#define PICO_FLASH_SIZE_BYTES 4194304
+#endif
+#define PICO_SHIM_FLASH_WINDOW_BYTES (256u * 1024u)
+extern uint8_t pico_shim_flash_window[PICO_SHIM_FLASH_WINDOW_BYTES];
+#define XIP_BASE ((uintptr_t)pico_shim_flash_window - (PICO_FLASH_SIZE_BYTES - PICO_SHIM_FLASH_WINDOW_BYTES))
+
+#define NUM_BANK0_GPIOS 48u
+
 // Single core: everything runs as the SDK's core 0.
 static inline uint get_core_num(void) {
     return 0;

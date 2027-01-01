@@ -27,10 +27,10 @@
 #include "audio_clock_div.h"
 #include "notify.h"
 
-#define ADAT_PIO                pio1   // PDM owns SM 0 on this block
+#define ADAT_PIO                pio1
 #define ADAT_SM                 1
 #define ADAT_DMA_DATA_CH        13     // 13/14 are unused in every config:
-#define ADAT_DMA_CTRL_CH        14     // outputs 0-3, PDM 4, input 5-12
+#define ADAT_DMA_CTRL_CH        14     // outputs 0-3, input 5-12
 #define ADAT_FRAME_WORDS        8      // 256 bits
 #define ADAT_RING_FRAMES        576    // 18 KB; must exceed cushion + slot ring fill cap
 #define ADAT_ALIGN_LEAD_FRAMES  96     // constant ADAT-vs-slot lead; underrun cushion
@@ -170,7 +170,7 @@ static void adat_stop_hw(void) {
     pio_sm_set_enabled(ADAT_PIO, ADAT_SM, false);
     pio_sm_clear_fifos(ADAT_PIO, ADAT_SM);
     // Force only OUR pin low via the SM's SET mapping; pio_sm_set_pins()
-    // would transiently drive every GPIO muxed to this PIO block (PDM).
+    // would transiently drive every GPIO muxed to this PIO block.
     if (adat_hw_pin != 0xFF)
         pio_sm_exec(ADAT_PIO, ADAT_SM, pio_encode_set(pio_pins, 0));
     adat_running = false;
@@ -238,7 +238,7 @@ void adat_output_set_config(bool enabled, uint8_t pin) {
 
 bool    adat_output_config_enabled(void) { return adat_cfg_enabled != 0; }
 uint8_t adat_output_pin(void)            { return adat_cfg_pin; }
-uint8_t adat_output_pi_pin(void)         { return adat_hw_pin; }    // pico_shim.c: the pin in use
+uint8_t adat_output_hw_pin(void)         { return adat_hw_pin; }
 
 // Sampled per packet by the DSP pipeline to pick the slot finalization mode
 // (see output_s24.h); must stay RAM-resident like its caller.

@@ -4,7 +4,7 @@ GPIO 12, LRCLK on GPIO 13).
 
 Usage: python3.14 firmware/PiZero/tools/smi_check.py [--types i2s,spdif,i2s,spdif] [--rate HZ] [--keep]
            [--hz HZ] [--silent]
-Sets each slot's output type with DSPi's REQ_SET_OUTPUT_TYPE, plays a quiet tone straight to the Pi (the
+Sets each slot's output type with DSPi's OUTPUT.TYPE, plays a quiet tone straight to the Pi (the
 Mac's default output is not changed), measures the SMI frame rate, then snapshots composed frames and
 decodes every slot from the pin bits. Slot types are put back afterwards unless --keep is given.
 The tone is 997 Hz so that no frame repeats and the composer's cost is that of composing every frame;
@@ -15,10 +15,9 @@ import struct
 import sys
 import time
 
+import dspi_vendor as vc
 from uac2_stream_check import Tone, find_board, read_stats
 
-REQ_SET_OUTPUT_TYPE, REQ_GET_OUTPUT_TYPE = 0xC0, 0xC1
-VENDOR_IFACE = 2
 BCK, LRCLK = 4, 5
 SMI_FIELDS = ("running", "dma_channel", "freq", "div_q8", "frames", "composed", "late", "irqs", "cs", "dma_debug",
               "compose_cycles", "reused")
@@ -90,11 +89,11 @@ def decode_spdif(words, bit):
 
 
 def set_type(dev, slot, t):
-    dev.ctrl_transfer(0xC1, REQ_SET_OUTPUT_TYPE, (t << 8) | slot, VENDOR_IFACE, 1)
+    vc.set_(dev, "OUTPUT.TYPE", t, slot)
 
 
 def get_type(dev, slot):
-    return dev.ctrl_transfer(0xC1, REQ_GET_OUTPUT_TYPE, slot, VENDOR_IFACE, 1)[0]
+    return vc.get8(dev, "OUTPUT.TYPE", slot)
 
 
 def classify(words, bit):
@@ -184,6 +183,7 @@ def main():
         if b["late"] != a["late"]:
             failures.append("composer late")
         first, words = snapshot(dev)
+        lrclk = struct.unpack("<2I", bytes(dev.ctrl_transfer(0xC0, 0x4B, 13, 20, 8)))[0]
         prev = b
         t_end = time.monotonic() + args.watch
         while time.monotonic() < t_end:
@@ -227,9 +227,13 @@ def main():
                   f"errors, samples {[g[1] for g in got[:6]]}")
             if len(got) < 28 or bad:
                 failures.append(f"slot {slot} S/PDIF decode")
-    for gpio, name, want in ((13, "LRCLK", 2 * args.rate * 0.02),):
-        n = struct.unpack("<2I", bytes(dev.ctrl_transfer(0xC0, 0x4B, gpio, 20, 8)))[0]
-        print(f"  GPIO {gpio} ({name}) on the pin: {n} level changes in 20 ms (about {want:.0f} expected)")
+    if 1 in types:
+        want = 2 * b["freq"] * 0.02
+        good = 0.9 * want <= lrclk <= want + 2      # the probe misses a few behind interrupts
+        print(f"  GPIO 13 (LRCLK) on the pin: {lrclk} level changes in 20 ms (about {want:.0f} expected)"
+              f"{'' if good else ' BAD'}")
+        if not good:
+            failures.append("LRCLK on the pin")
     if failures:
         print("FAIL: " + ", ".join(failures))
         return 1

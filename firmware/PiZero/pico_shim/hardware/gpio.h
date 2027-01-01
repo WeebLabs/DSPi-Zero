@@ -26,7 +26,6 @@ typedef enum gpio_function {
 
 #define GPIO_OUT 1
 #define GPIO_IN  0
-#define NUM_BANK0_GPIOS 48u
 
 enum gpio_irq_level {
     GPIO_IRQ_LEVEL_LOW = 0x1u,

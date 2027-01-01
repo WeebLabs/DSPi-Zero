@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 // UAC2 stereo speaker with explicit feedback, alts 1 (16-bit) and 2 (24-bit) at 44.1, 48 and 96 kHz,
@@ -40,3 +41,8 @@
     + TUD_AUDIO_DESC_FEATURE_UNIT_TWO_CHANNEL_LEN + TUD_AUDIO_DESC_STD_AS_INT_LEN + 2 * UAC2_AS_ALT_LEN)
 
 extern char usb_serial_string[17];
+
+// DSPi's usb_descriptors.c, for its vendor commands, which find this header in place of DSPi's own.
+extern char usb_descriptor_str_serial[17];
+extern const uint8_t desc_ms_os_20[];
+extern const size_t desc_ms_os_20_len;

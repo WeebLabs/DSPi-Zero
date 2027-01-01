@@ -9,7 +9,6 @@
 #define PICO_SPDIF_PIN_2            9
 #define PICO_SPDIF_PIN_3            10
 #define PICO_SPDIF_PIN_4            11
-#define PICO_PDM_PIN                21      // no PDM output on the Pi yet; an SMI line no default uses
 #define PICO_ADAT_PIN               16      // SD8
 #define PICO_I2S_BCK_PIN            12      // LRCLK 13
 #define PICO_I2S_BCK_PIN_SLAVE      26      // an external master's LRCLK on 27

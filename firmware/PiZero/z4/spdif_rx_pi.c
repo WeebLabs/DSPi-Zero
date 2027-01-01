@@ -19,9 +19,12 @@
 #define DECODE_TIMEOUT_US 10000u    // no block for this long loses the signal
 #define CAPTURE_CHUNK_SAMPLES 131072u   // pcm_capture_pi.c's chunk
 
-#define fifo_buff (input_capture_arena.spdif_fifo)
+// DSPi's input uses the arena, as on the RP2350. The bench monitor runs beside another input, USB included,
+// that owns the arena, so it has its own.
+static uint32_t monitor_fifo[SPDIF_RX_FIFO_SIZE];
+#define fifo_buff (rx.fifo)
 _Static_assert(PCM_CAPTURE_TAIL >= SPDIF_RING_TAIL, "the capture's tail covers the decoder's look-ahead");
-_Static_assert(sizeof(input_capture_arena.spdif_fifo) == SPDIF_RX_FIFO_SIZE * 4, "arena S/PDIF FIFO size");
+_Static_assert(sizeof(input_capture_arena.spdif.fifo) == SPDIF_RX_FIFO_SIZE * 4, "arena S/PDIF FIFO size");
 
 static spdif_rx_config_t gcfg;
 static volatile bool running;   // the capture is this receiver's
@@ -47,7 +50,8 @@ static struct {
     uint64_t blk_at;
     bool blk_ok;
     uint8_t blk_c[SPDIF_BLOCK_SIZE / 16];
-} rx = {.blk_pos = SPDIF_BLOCK_SIZE};
+    uint32_t *fifo;
+} rx = {.blk_pos = SPDIF_BLOCK_SIZE, .fifo = monitor_fifo};
 static uint64_t prev_blk_at;
 static uint32_t block_count;
 static uint32_t last_block_us;
@@ -197,11 +201,9 @@ static void on_capture(const uint32_t *ring, uint32_t ring_words, uint64_t end) 
     }
 }
 
-void spdif_rx_start(const spdif_rx_config_t *config) {
-    if (monitor) {
-        spdif_rx_pi_monitor(false);     // DSPi's input takes the receiver from the bench
-    }
+static void receiver_start(const spdif_rx_config_t *config, uint32_t *fifo) {
     uint32_t save = irq_global_disable();
+    rx.fifo = fifo;
     gcfg = *config;
     state = SPDIF_RX_STATE_NO_SIGNAL;
     samp_freq = SAMP_FREQ_NONE;
@@ -219,6 +221,13 @@ void spdif_rx_start(const spdif_rx_config_t *config) {
     running = true;
     irq_global_restore(save);
     pcm_capture_start(on_capture);
+}
+
+void spdif_rx_start(const spdif_rx_config_t *config) {
+    if (monitor) {
+        spdif_rx_pi_monitor(false);     // DSPi's input takes the receiver from the bench
+    }
+    receiver_start(config, input_capture_arena.spdif.fifo);
 }
 
 void spdif_rx_end(void) {
@@ -336,12 +345,10 @@ bool spdif_rx_pi_monitor(bool on) {
         if (running || pcm_capture_running()) {
             return false;   // DSPi's S/PDIF or ADAT input is using the capture
         }
-        input_arena_claim(INPUT_ARENA_SPDIF);
         spdif_rx_config_t cfg = {.data_pin = 20, .flags = SPDIF_RX_FLAGS_ALL};
-        spdif_rx_start(&cfg);
+        receiver_start(&cfg, monitor_fifo);
     } else {
         spdif_rx_end();
-        input_arena_release(INPUT_ARENA_SPDIF);
     }
     monitor = on;
     return true;

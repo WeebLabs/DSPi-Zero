@@ -22,27 +22,19 @@ import math
 import struct
 import time
 
+import dspi_vendor as vc
 from uac2_stream_check import Tone, find_board
 from smi_check import smi_stats
 from cpu_check import meter
-from i2s_input_check import (VENDOR_IFACE, SRC_USB, set_source, get_source, set_rate, get_rate, peaks,
+from i2s_input_check import (SRC_USB, set_source, get_source, set_rate, get_rate, peaks,
                              set_output_enable, get_output_enable, siggen, wait_for)
 
 SRC_ADAT = 3
-REQ_SET_ADAT_INPUT_ENABLE, REQ_GET_ADAT_INPUT_ENABLE = 0x68, 0x69
-REQ_SET_ADAT_INPUT_PIN, REQ_GET_ADAT_INPUT_PIN = 0x6A, 0x6B
-REQ_SET_ADAT_INPUT_CLOCK_MODE, REQ_GET_ADAT_INPUT_CLOCK_MODE = 0x6C, 0x6D
-REQ_GET_ADAT_INPUT_STATUS = 0x6E
-REQ_SET_ADAT_ENABLE, REQ_GET_ADAT_ENABLE, REQ_GET_ADAT_PIN = 0xCA, 0xCB, 0xCD
 STATES = {0: "inactive", 1: "acquiring", 2: "syncing", 3: "locked", 4: "relocking"}
 
 FIELDS = ("magic running rate chunks samples_lo samples_hi words published overflows flips dec_lo dec_hi "
           "chunk_cycles_max headroom_min frames header_errors syncs sine_checked sine_errors sine_worst "
           "p0 p1 p2 p3 p4 p5 p6 p7 inst l1d l2d mispred").split()
-
-
-def req(dev, code, value=0, n=1):
-    return bytes(dev.ctrl_transfer(0xC1, code, value, VENDOR_IFACE, n, timeout=1000))
 
 
 def status(dev):
@@ -67,13 +59,13 @@ def bench(dev, rate=48000, hz=997.0, tol=16, on=True):
 
 def dspi_status(dev):
     state, mode, en, pin, rate_ok, locks, losses, slips, herr, _, rate, measured = struct.unpack(
-        "<8BHHII", req(dev, REQ_GET_ADAT_INPUT_STATUS, 0, 20))
+        "<8BHHII", vc.get(dev, "INPUT.ADAT_RX_STATUS"))
     return dict(state=STATES.get(state, state), mode=mode, enabled=en, pin=pin, rate_ok=rate_ok, locks=locks,
                 losses=losses, slips=slips, header_err=herr, rate=rate, measured=measured)
 
 
 def set_mode(dev, mode):
-    return req(dev, REQ_SET_ADAT_INPUT_CLOCK_MODE, mode)[0]
+    vc.set_(dev, "INPUT.ADAT_RX_CLOCK_MODE", mode)
 
 
 def watch(dev, seconds, rate):
@@ -174,19 +166,23 @@ def main():
     if dev is None:
         raise SystemExit("FAIL: no DSPi Zero")
     status(dev)
-    old = dict(source=get_source(dev), rate=get_rate(dev), adat_out=req(dev, REQ_GET_ADAT_ENABLE)[0],
-               adat_in=req(dev, REQ_GET_ADAT_INPUT_ENABLE)[0], pin=req(dev, REQ_GET_ADAT_INPUT_PIN)[0],
-               mode=req(dev, REQ_GET_ADAT_INPUT_CLOCK_MODE)[0], enables=[get_output_enable(dev, o) for o in range(8)])
+    old = dict(source=get_source(dev), rate=get_rate(dev), adat_out=vc.get8(dev, "OUTPUT.ADAT_TX_ENABLE"),
+               adat_in=vc.get8(dev, "INPUT.ADAT_RX_ENABLE"), pin=vc.get8(dev, "INPUT.ADAT_RX_PIN"),
+               mode=vc.get8(dev, "INPUT.ADAT_RX_CLOCK_MODE"),
+               enables=[get_output_enable(dev, o) for o in range(8)])
     results = {}
     try:
         set_source(dev, SRC_USB)
         time.sleep(0.5)
-        st = req(dev, REQ_SET_ADAT_ENABLE, 1)[0]
+        st = vc.try_set(dev, "OUTPUT.ADAT_TX_ENABLE", 1)
         # The Pi reads ADAT on GPIO 20, the PCM block's input, which it shares with S/PDIF input 1.
         in_pin = 20
-        st_pin = req(dev, REQ_SET_ADAT_INPUT_PIN, in_pin)[0]
-        st_en = req(dev, REQ_SET_ADAT_INPUT_ENABLE, 1)[0]
-        print(f"ADAT output enable {st}, input pin {in_pin} {st_pin}, input enable {st_en} (0 is success)")
+        st_pin = vc.try_set(dev, "INPUT.ADAT_RX_PIN", in_pin)
+        st_en = vc.try_set(dev, "INPUT.ADAT_RX_ENABLE", 1)
+        print(f"ADAT output enable {vc.result_name(st)}, input pin {in_pin} {vc.result_name(st_pin)}, input enable "
+              f"{vc.result_name(st_en)}")
+        if st or st_pin or st_en:
+            raise SystemExit("FAIL: DSPi refused the ADAT settings")
         for o in range(8):
             set_output_enable(dev, o, 1)
         siggen(dev, True)
@@ -198,9 +194,9 @@ def main():
         set_source(dev, SRC_USB)
         time.sleep(0.5)
         set_mode(dev, old["mode"])
-        req(dev, REQ_SET_ADAT_INPUT_ENABLE, old["adat_in"])
-        req(dev, REQ_SET_ADAT_INPUT_PIN, old["pin"])     # 0xFF clears it, as it was
-        req(dev, REQ_SET_ADAT_ENABLE, old["adat_out"])
+        vc.set_(dev, "INPUT.ADAT_RX_ENABLE", old["adat_in"])
+        vc.set_(dev, "INPUT.ADAT_RX_PIN", old["pin"])     # 0xFF clears it, as it was
+        vc.set_(dev, "OUTPUT.ADAT_TX_ENABLE", old["adat_out"])
         set_rate(dev, old["rate"])
         for o in range(8):
             set_output_enable(dev, o, old["enables"][o])
